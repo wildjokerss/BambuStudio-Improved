@@ -125,28 +125,34 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
             brew install automake texinfo nasm yasm x264
-            brew uninstall --ignore-dependencies zstd
+            # Hide zstd from the deps build. Uninstalling it breaks the Homebrew curl,
+            # and with it every later brew download.
+            brew unlink zstd
             source .github/scripts/macos_cmake.sh
             ./BuildMac.sh -d -x -a x86_64 -t 10.15 -1
             for arch in x86_64; do
                 (cd "${{ github.workspace }}/deps/build/${arch}" && \
                 find . -mindepth 1 -maxdepth 1 ! -name 'BambuStudio_deps' -exec rm -rf {} +)
             done
-            brew install zstd
+            # Used by the cache step. Never lose a finished build over it.
+            brew link --overwrite zstd || echo "::warning::could not relink zstd"
       
       - name: Build on Mac ${{ inputs.arch }}
         if: inputs.os == 'macos-15' || inputs.os == 'macos-26'
         working-directory: ${{ github.workspace }}
         run: |
             brew install automake texinfo nasm yasm x264
-            brew uninstall --ignore-dependencies zstd
+            # Hide zstd from the deps build. Uninstalling it breaks the Homebrew curl,
+            # and with it every later brew download.
+            brew unlink zstd
             source .github/scripts/macos_cmake.sh
             ./BuildMac.sh -d -x -a universal -t 10.15 -1
             for arch in arm64 x86_64; do
                 (cd "${{ github.workspace }}/deps/build/${arch}" && \
                 find . -mindepth 1 -maxdepth 1 ! -name 'BambuStudio_deps' -exec rm -rf {} +)
             done
-            brew install zstd
+            # Used by the cache step. Never lose a finished build over it.
+            brew link --overwrite zstd || echo "::warning::could not relink zstd"
 
       - name: pack deps on Macos
         if: inputs.os == 'macos-15-intel' || inputs.os == 'macos-15' || inputs.os == 'macos-26'
