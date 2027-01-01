@@ -4,7 +4,7 @@
 #   CMakeLists.txt.in                - upstream root overlay + wrapper install
 #   OpenMeshCraftConfig.cmake.in     - Config installed into dependency prefix
 #   wrapper/                         - C ABI sources
-#   0001-*.patch, 0002-*.patch       - fixes on top of the fetched source
+#   0001-*.patch ... 0003-*.patch     - fixes on top of the fetched source
 #
 # Install tree (CMAKE_PREFIX_PATH):
 #   include/OpenMeshCraft/OpenMeshCraftBoolean.h
@@ -289,10 +289,12 @@ bambustudio_add_cmake_project(OpenMeshCraft
     ${_OMC_DIR}/OpenMeshCraftConfig.cmake.in
     <SOURCE_DIR>/OpenMeshCraftConfig.cmake.in
   # 0001: coplanar input crashes/hangs; 0002: coincident face winding, no input
-  # limit, labeled arrangement export (used by wrapper/OpenMeshCraftBoolean.cpp).
+  # limit, labeled arrangement export (used by wrapper/OpenMeshCraftBoolean.cpp);
+  # 0003: Windows headers included outside namespace OMC (ARM64 build).
   COMMAND git apply ${OMC_DIRECTORY_FLAG} --verbose --ignore-space-change --whitespace=fix
     ${_OMC_DIR}/0001-OpenMeshCraft-coplanar-crash-fix.patch
     ${_OMC_DIR}/0002-OpenMeshCraft-coincident-winding-labels-export.patch
+    ${_OMC_DIR}/0003-OpenMeshCraft-windows-headers-namespace.patch
   CMAKE_ARGS
     -DOMC_BUILD_TEST=OFF
     -DOMC_MASTER_PROJECT=OFF
