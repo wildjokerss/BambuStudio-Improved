@@ -1,21 +1,36 @@
 #include "PrintConfig.hpp"
+#include "AdaptiveLayerMerge.hpp"
+#include "Preset.hpp"
 #include "ClipperUtils.hpp"
 #include "Config.hpp"
 #include "Flow.hpp"
 #include "I18N.hpp"
 #include "FilamentMixer.hpp"
+#include "Utils.hpp"
+#include "LocalesUtils.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <functional>
 #include <set>
 #include <cmath>
+#include <cstdlib>
+#include <sstream>
 #include <boost/algorithm/string/case_conv.hpp>
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/algorithm/string/split.hpp>
+#include <boost/filesystem/path.hpp>
 #include <boost/format.hpp>
 #include <boost/lexical_cast.hpp>
-#include <boost/log/trivial.hpp>
+#include <boost/nowide/fstream.hpp>
 #include <boost/thread.hpp>
 
+#include "nlohmann/json.hpp"
+
 #include <float.h>
+#include "libslic3r/Log.hpp"
 
 namespace {
 std::set<std::string> SplitStringAndRemoveDuplicateElement(const std::string &str, const std::string &separator)
@@ -62,6 +77,8 @@ namespace Slic3r {
 const std::vector<std::string> filament_extruder_override_keys = {
     // floats
     "filament_retraction_length",
+    "filament_retract_length_toolchange",
+    "filament_retract_restart_extra_toolchange",
     "filament_z_hop",
     "filament_z_hop_types",
     "filament_retract_lift_above",  //not in filament_options_with_variant, not used?
@@ -103,9 +120,574 @@ const std::vector<std::string> filament_overhang_override_keys = {
 size_t get_extruder_index(const GCodeConfig& config, unsigned int filament_id)
 {
     if (filament_id < config.filament_map.size()) {
-        return config.filament_map.get_at(filament_id)-1;
+        const int mapped = config.filament_map.get_at(filament_id);
+        return mapped > 0 ? size_t(mapped - 1) : 0;
     }
     return 0;
+}
+
+bool has_authoritative_per_slot_nozzle_diameters(
+    bool handle_hotend_as_extruder, const std::vector<int> &slot_counts,
+    const std::vector<double> &slot_diameters)
+{
+    if (slot_diameters.empty())
+        return false;
+    if (handle_hotend_as_extruder)
+        return true;
+
+    // Requiring an extruder with several slots would reject a dual-extruder machine that carries one
+    // diameter per side, and its slots would then be filtered against a single representative diameter.
+    // A self-consistent per-slot list is authoritative on its own.
+    size_t expected_slot_count = 0;
+    for (int count : slot_counts)
+        if (count > 0)
+            expected_slot_count += size_t(count);
+    return expected_slot_count > 0 && slot_diameters.size() == expected_slot_count;
+}
+
+bool multi_nozzle_diameter_mode_enabled(const ConfigOptionResolver &config)
+{
+    const auto *opt = config.option<ConfigOptionBool>("multi_nozzle_diameter_mode");
+    return opt != nullptr && opt->value;
+}
+
+std::string process_nozzle_diameter_mode_tag(const ConfigBase &config)
+{
+    const auto *opt = config.option<ConfigOptionString>("process_nozzle_diameter_mode");
+    return opt != nullptr ? opt->value : std::string();
+}
+
+std::string printer_nozzle_diameter_mode_tag(const ConfigBase &config)
+{
+    const auto *opt = config.option<ConfigOptionString>("printer_nozzle_diameter_mode");
+    return opt != nullptr ? opt->value : std::string();
+}
+
+namespace {
+
+// One diameter of a rule set in resources/info/multi_nozzle_rules.json.
+struct MultiNozzleDiameterRule
+{
+    double                         diameter = 0.;
+    std::map<ExtruderType, double> retraction_length; // per extruder type: a Bowden extruder retracts further
+    double                         ironing_inset = 0.;
+    int                            wall_loops = 0;
+    int                            top_shell_layers = 0;
+    double                         top_shell_thickness = 0.;
+    int                            bottom_shell_layers = 0;
+    double                         bottom_shell_thickness = 0.;
+    int                            top_color_penetration_layers = 0;
+    int                            bottom_color_penetration_layers = 0;
+    double                         support_top_z_distance = 0.;
+    double                         support_bottom_z_distance = 0.;
+    double                         prime_tower_line_width = 0.;
+    double                         prime_tower_ramming_line_width = 0.;
+    double                         prime_tower_feedrate_factor = 0.;
+};
+
+using MultiNozzleRuleSet = std::vector<MultiNozzleDiameterRule>;
+
+// Keyed by printer_model.
+using MultiNozzleRules = std::map<std::string, MultiNozzleRuleSet>;
+
+ExtruderType extruder_type_from_name(const std::string &name)
+{
+    const t_config_enum_values &names = ConfigOptionEnum<ExtruderType>::get_enum_values();
+    const auto                  it    = names.find(name);
+    if (it == names.end())
+        throw ConfigurationError("multi_nozzle_rules.json: unknown extruder type " + name);
+    return ExtruderType(it->second);
+}
+
+MultiNozzleDiameterRule parse_diameter_rule(const std::string &diameter, const nlohmann::json &j)
+{
+    MultiNozzleDiameterRule rule;
+    rule.diameter = string_to_double_decimal_point(diameter);
+    if (rule.diameter <= 0.)
+        throw ConfigurationError("multi_nozzle_rules.json: invalid diameter " + diameter);
+    for (const auto &[extruder_type, length] : j.at("retraction_length").items())
+        rule.retraction_length[extruder_type_from_name(extruder_type)] = length.get<double>();
+    rule.ironing_inset                   = j.at("ironing_inset").get<double>();
+    rule.wall_loops                      = j.at("wall_loops").get<int>();
+    rule.top_shell_layers                = j.at("top_shell_layers").get<int>();
+    rule.top_shell_thickness             = j.at("top_shell_thickness").get<double>();
+    rule.bottom_shell_layers             = j.at("bottom_shell_layers").get<int>();
+    rule.bottom_shell_thickness          = j.at("bottom_shell_thickness").get<double>();
+    rule.top_color_penetration_layers    = j.at("top_color_penetration_layers").get<int>();
+    rule.bottom_color_penetration_layers = j.at("bottom_color_penetration_layers").get<int>();
+    rule.support_top_z_distance          = j.at("support_top_z_distance").get<double>();
+    rule.support_bottom_z_distance       = j.at("support_bottom_z_distance").get<double>();
+    rule.prime_tower_line_width          = j.at("prime_tower_line_width").get<double>();
+    rule.prime_tower_ramming_line_width  = j.at("prime_tower_ramming_line_width").get<double>();
+    rule.prime_tower_feedrate_factor     = j.at("prime_tower_feedrate_factor").get<double>();
+    return rule;
+}
+
+MultiNozzleRules load_multi_nozzle_rules()
+{
+    const boost::filesystem::path path = boost::filesystem::path(resources_dir()) / "info" / "multi_nozzle_rules.json";
+    boost::nowide::ifstream       in(path.string());
+    if (!in.is_open())
+        throw ConfigurationError("cannot open " + path.string());
+    const nlohmann::json j = nlohmann::json::parse(in);
+
+    MultiNozzleRules rules;
+    for (const auto &[printer_model, diameters] : j.at("printer_models").items()) {
+        MultiNozzleRuleSet &set = rules[printer_model];
+        for (const auto &[diameter, values] : diameters.items())
+            set.push_back(parse_diameter_rule(diameter, values));
+    }
+    BOOST_LOG_TRIVIAL(info) << "multi-nozzle rules loaded for " << rules.size() << " printer models";
+    return rules;
+}
+
+const MultiNozzleRules &multi_nozzle_rules()
+{
+    static const MultiNozzleRules rules = load_multi_nozzle_rules();
+    return rules;
+}
+
+std::string printer_model_of(const ConfigBase &config)
+{
+    const auto *printer_model = config.option<ConfigOptionString>("printer_model");
+    return printer_model == nullptr ? std::string() : printer_model->value;
+}
+
+const MultiNozzleRuleSet *find_multi_nozzle_rule_set(const ConfigBase &config)
+{
+    const MultiNozzleRules &rules = multi_nozzle_rules();
+    const auto              it    = rules.find(printer_model_of(config));
+    return it == rules.end() ? nullptr : &it->second;
+}
+
+// The rule of the config's printer model for nozzle_diameter, or null when the rule set has no entry for that diameter.
+const MultiNozzleDiameterRule *find_multi_nozzle_diameter_rule(const ConfigBase &config, double nozzle_diameter)
+{
+    const MultiNozzleRuleSet *set = find_multi_nozzle_rule_set(config);
+    if (set == nullptr)
+        throw ConfigurationError("printer model " + printer_model_of(config) + " has no multi-diameter rule set");
+    for (const MultiNozzleDiameterRule &rule : *set)
+        if (std::abs(nozzle_diameter - rule.diameter) < 1e-3)
+            return &rule;
+    return nullptr;
+}
+
+template<typename T>
+T multi_nozzle_value(const ConfigBase &config, double nozzle_diameter, T preset_value, T MultiNozzleDiameterRule::*member)
+{
+    const MultiNozzleDiameterRule *rule = find_multi_nozzle_diameter_rule(config, nozzle_diameter);
+    return rule == nullptr ? preset_value : rule->*member;
+}
+
+// Extruder type of a filament row's extruder variant, e.g. "Bowden High Flow" -> etBowden.
+ExtruderType extruder_type_of_variant(const std::string &variant)
+{
+    for (const auto &[name, type] : ConfigOptionEnum<ExtruderType>::get_enum_values())
+        if (boost::algorithm::starts_with(variant, name + " "))
+            return ExtruderType(type);
+    throw ConfigurationError("filament_extruder_variant " + variant + " names no extruder type");
+}
+
+} // namespace
+
+bool supports_multi_nozzle_diameter_mode(const ConfigBase &config)
+{
+    return find_multi_nozzle_rule_set(config) != nullptr;
+}
+
+double multi_nozzle_retraction_length(const ConfigBase &config, double nozzle_diameter, ExtruderType extruder_type, double preset_value)
+{
+    const MultiNozzleDiameterRule *rule = find_multi_nozzle_diameter_rule(config, nozzle_diameter);
+    if (rule == nullptr)
+        return preset_value;
+    const auto it = rule->retraction_length.find(extruder_type);
+    if (it == rule->retraction_length.end())
+        throw ConfigurationError("multi_nozzle_rules.json: no retraction length for extruder type " +
+                                 ConfigOptionEnum<ExtruderType>::get_enum_names()[extruder_type] + " of printer model " +
+                                 printer_model_of(config));
+    return it->second;
+}
+
+double multi_nozzle_ironing_inset(const ConfigBase &config, double nozzle_diameter, double preset_value)
+{
+    return multi_nozzle_value(config, nozzle_diameter, preset_value, &MultiNozzleDiameterRule::ironing_inset);
+}
+
+int multi_nozzle_wall_loops(const ConfigBase &config, double nozzle_diameter, int preset_value)
+{
+    return multi_nozzle_value(config, nozzle_diameter, preset_value, &MultiNozzleDiameterRule::wall_loops);
+}
+
+int multi_nozzle_top_shell_layers(const ConfigBase &config, double nozzle_diameter, int preset_value)
+{
+    return multi_nozzle_value(config, nozzle_diameter, preset_value, &MultiNozzleDiameterRule::top_shell_layers);
+}
+
+double multi_nozzle_top_shell_thickness(const ConfigBase &config, double nozzle_diameter, double preset_value)
+{
+    return multi_nozzle_value(config, nozzle_diameter, preset_value, &MultiNozzleDiameterRule::top_shell_thickness);
+}
+
+int multi_nozzle_bottom_shell_layers(const ConfigBase &config, double nozzle_diameter, int preset_value)
+{
+    return multi_nozzle_value(config, nozzle_diameter, preset_value, &MultiNozzleDiameterRule::bottom_shell_layers);
+}
+
+double multi_nozzle_bottom_shell_thickness(const ConfigBase &config, double nozzle_diameter, double preset_value)
+{
+    return multi_nozzle_value(config, nozzle_diameter, preset_value, &MultiNozzleDiameterRule::bottom_shell_thickness);
+}
+
+int multi_nozzle_top_color_penetration_layers(const ConfigBase &config, double nozzle_diameter, int preset_value)
+{
+    return multi_nozzle_value(config, nozzle_diameter, preset_value, &MultiNozzleDiameterRule::top_color_penetration_layers);
+}
+
+int multi_nozzle_bottom_color_penetration_layers(const ConfigBase &config, double nozzle_diameter, int preset_value)
+{
+    return multi_nozzle_value(config, nozzle_diameter, preset_value, &MultiNozzleDiameterRule::bottom_color_penetration_layers);
+}
+
+double multi_nozzle_support_top_z_distance(const ConfigBase &config, double nozzle_diameter, double preset_value)
+{
+    return multi_nozzle_value(config, nozzle_diameter, preset_value, &MultiNozzleDiameterRule::support_top_z_distance);
+}
+
+double multi_nozzle_support_bottom_z_distance(const ConfigBase &config, double nozzle_diameter, double preset_value)
+{
+    return multi_nozzle_value(config, nozzle_diameter, preset_value, &MultiNozzleDiameterRule::support_bottom_z_distance);
+}
+
+const char *project_support_z_distance_key(const std::string &opt_key)
+{
+    if (opt_key == "support_top_z_distance")
+        return project_support_top_z_distance_key;
+    if (opt_key == "support_bottom_z_distance")
+        return project_support_bottom_z_distance_key;
+    return nullptr;
+}
+
+double project_support_z_distance(const ConfigOptionResolver &config, const std::string &opt_key)
+{
+    const char *project_key = project_support_z_distance_key(opt_key);
+    const auto *opt         = project_key != nullptr ? config.option<ConfigOptionFloat>(project_key) : nullptr;
+    return opt != nullptr && opt->value >= 0. ? opt->value : -1.;
+}
+
+bool is_multi_nozzle_auto_option(const std::string &opt_key)
+{
+    static const std::set<std::string> auto_options {
+        "retraction_length",
+        "min_layer_height",
+        "max_layer_height",
+        "ironing_inset",
+        "wall_loops",
+        "top_shell_layers",
+        "bottom_shell_layers",
+        "top_shell_thickness",
+        "bottom_shell_thickness",
+        "top_color_penetration_layers",
+        "bottom_color_penetration_layers",
+        "support_top_z_distance",
+        "support_bottom_z_distance",
+        "prime_tower_feedrate_factor",
+        "prime_tower_line_width",
+        "prime_tower_ramming_line_width"
+    };
+    return auto_options.count(opt_key.substr(0, opt_key.find('#'))) > 0;
+}
+
+double multi_nozzle_prime_tower_line_width(const ConfigBase &config, double nozzle_diameter, double preset_value)
+{
+    return multi_nozzle_value(config, nozzle_diameter, preset_value, &MultiNozzleDiameterRule::prime_tower_line_width);
+}
+
+double multi_nozzle_prime_tower_ramming_line_width(const ConfigBase &config, double nozzle_diameter, double preset_value)
+{
+    return multi_nozzle_value(config, nozzle_diameter, preset_value, &MultiNozzleDiameterRule::prime_tower_ramming_line_width);
+}
+
+double multi_nozzle_prime_tower_feedrate_factor(const ConfigBase &config, double nozzle_diameter, double preset_value)
+{
+    return multi_nozzle_value(config, nozzle_diameter, preset_value, &MultiNozzleDiameterRule::prime_tower_feedrate_factor);
+}
+
+bool uses_multi_nozzle_initial_layer_line_width(const ConfigBase &printer_config, bool multi_nozzle_diameter_mode)
+{
+    const auto *hotend_as_extruder = printer_config.option<ConfigOptionBool>("handle_hotend_as_extruder");
+    return multi_nozzle_diameter_mode && supports_multi_nozzle_diameter_mode(printer_config) &&
+           hotend_as_extruder != nullptr && hotend_as_extruder->value;
+}
+
+// The diameters that describe what the machine offers: per-slot where that data is authoritative,
+// per-extruder otherwise. Per-slot diameters describe the capability of both single-extruder multi-nozzle
+// machines and H2C-class multi-extruder machines. The "offers more than one diameter" query reads this.
+static const std::vector<double> *configured_nozzle_diameters(const ConfigBase &config)
+{
+    const auto *per_slot     = config.option<ConfigOptionFloats>("extruder_nozzle_diameter");
+    const auto *slot_counts  = config.option<ConfigOptionInts>("extruder_nozzle_count");
+    const auto *hotend_as_extruder = config.option<ConfigOptionBool>("handle_hotend_as_extruder");
+    static const std::vector<int> no_slot_counts;
+    if (per_slot != nullptr && has_authoritative_per_slot_nozzle_diameters(
+        hotend_as_extruder != nullptr && hotend_as_extruder->value,
+        slot_counts != nullptr ? slot_counts->values : no_slot_counts,
+        per_slot->values))
+        return &per_slot->values;
+    const auto *per_extruder = config.option<ConfigOptionFloatsNullable>("nozzle_diameter");
+    return per_extruder != nullptr ? &per_extruder->values : nullptr;
+}
+
+bool has_multiple_configured_nozzle_diameters(const ConfigBase &config)
+{
+    if (! multi_nozzle_diameter_mode_enabled(config))
+        return false;
+
+    const std::vector<double> *diameters = configured_nozzle_diameters(config);
+    if (diameters == nullptr)
+        return false;
+
+    double first = 0.;
+    for (double diameter : *diameters) {
+        if (diameter <= EPSILON)
+            continue;
+        if (first <= EPSILON)
+            first = diameter;
+        else if (std::abs(diameter - first) > EPSILON)
+            return true;
+    }
+    return false;
+}
+
+double layer_grid_nozzle_diameter(const ConfigBase &config)
+{
+    const double primary = primary_nozzle_diameter(config);
+    if (! multi_nozzle_diameter_mode_enabled(config) || primary <= EPSILON)
+        return primary;
+
+    // The grid is pinned to the 0.2 nozzle even when the rack does not carry one: a rack without a 0.2 must
+    // still slice on the grid the 0.2 would need, or every band count rescales the moment one is mounted.
+    return 0.2;
+}
+
+int layer_grid_subdivision(const ConfigBase &config)
+{
+    const double primary = primary_nozzle_diameter(config);
+    const double anchor  = layer_grid_nozzle_diameter(config);
+    if (primary <= EPSILON || anchor <= EPSILON)
+        return 1;
+    // Integer ratio: a fractional one would leave band_size unable to divide the grid evenly.
+    return std::max(1, int(primary / anchor + 0.5));
+}
+
+void sync_mixed_filament_nozzle_diameters(DynamicPrintConfig &config)
+{
+    auto *selected = config.option<ConfigOptionStrings>("filament_diameter_map");
+    const auto *is_mixed = config.option<ConfigOptionBools>("filament_is_mixed");
+    const auto *components = config.option<ConfigOptionStrings>("filament_mixed_components");
+    if (selected == nullptr || is_mixed == nullptr || components == nullptr)
+        return;
+
+    const size_t slot_count = std::max(
+        selected->values.size(), std::max(is_mixed->values.size(), components->values.size()));
+    selected->values.resize(slot_count);
+
+    for (size_t index = 0; index < slot_count; ++index) {
+        if (index >= is_mixed->values.size() || !is_mixed->values[index])
+            continue;
+
+        selected->values[index].clear();
+        if (index >= components->values.size())
+            continue;
+
+        const std::vector<unsigned int> component_ids =
+            parse_mixed_components(components->values[index]);
+        std::string common_diameter;
+        bool valid = component_ids.size() >= 2;
+        for (unsigned int component_id : component_ids) {
+            const size_t component_index = component_id > 0 ? component_id - 1 : size_t(-1);
+            if (component_id == 0 || component_index >= selected->values.size() ||
+                (component_index < is_mixed->values.size() && is_mixed->values[component_index])) {
+                valid = false;
+                break;
+            }
+
+            const std::string &component_diameter = selected->values[component_index];
+            const double diameter = string_to_double_decimal_point(component_diameter.c_str());
+            if (diameter <= 0. || component_diameter.find(';') != std::string::npos) {
+                valid = false;
+                break;
+            }
+
+            const std::string normalized = format_diameter_to_str(diameter);
+            if (common_diameter.empty())
+                common_diameter = normalized;
+            else if (normalized != common_diameter) {
+                valid = false;
+                break;
+            }
+        }
+
+        if (valid)
+            selected->values[index] = common_diameter;
+    }
+}
+
+bool complete_filament_nozzle_diameter_selections(
+    DynamicPrintConfig &config, const std::vector<std::string> &supported_diameters)
+{
+    auto *selected = config.option<ConfigOptionStrings>("filament_diameter_map", true);
+    if (selected == nullptr)
+        return false;
+
+    if (! multi_nozzle_diameter_mode_enabled(config)) {
+        std::fill(selected->values.begin(), selected->values.end(), std::string());
+        return false;
+    }
+
+    std::set<std::string> configured;
+    auto collect_diameters = [&configured](const std::vector<double> &diameters) {
+        for (double diameter : diameters)
+            if (diameter > 0.)
+                configured.insert(format_diameter_to_str(diameter));
+    };
+    const auto *per_slot = config.option<ConfigOptionFloats>("extruder_nozzle_diameter");
+    const auto *per_extruder = config.option<ConfigOptionFloatsNullable>("nozzle_diameter");
+    const auto *per_extruder_slot_counts = config.option<ConfigOptionInts>("extruder_nozzle_count");
+    const std::vector<int> empty_slot_counts;
+    if (per_slot != nullptr && has_authoritative_per_slot_nozzle_diameters(
+        config.opt_bool("handle_hotend_as_extruder"),
+        per_extruder_slot_counts != nullptr ? per_extruder_slot_counts->values : empty_slot_counts,
+        per_slot->values))
+        collect_diameters(per_slot->values);
+    else if (per_extruder != nullptr)
+        collect_diameters(per_extruder->values);
+
+    const auto *is_mixed = config.option<ConfigOptionBools>("filament_is_mixed");
+    size_t filament_count = selected->values.size();
+    if (is_mixed != nullptr)
+        filament_count = std::max(filament_count, is_mixed->values.size());
+    filament_count = std::max(filament_count, supported_diameters.size());
+    if (const auto *colours = config.option<ConfigOptionStrings>("filament_colour"))
+        filament_count = std::max(filament_count, colours->values.size());
+    selected->values.resize(filament_count);
+
+    if (configured.size() < 2) {
+        std::fill(selected->values.begin(), selected->values.end(), std::string());
+        return false;
+    }
+
+    auto parse_supported = [](const std::string &joined) {
+        std::set<std::string> values;
+        std::string token;
+        std::stringstream stream(joined);
+        while (std::getline(stream, token, ';')) {
+            const double diameter = string_to_double_decimal_point(token.c_str());
+            if (diameter > 0.)
+                values.insert(format_diameter_to_str(diameter));
+        }
+        return values;
+    };
+
+    for (size_t index = 0; index < filament_count; ++index) {
+        if (is_mixed != nullptr && index < is_mixed->values.size() && is_mixed->values[index])
+            continue;
+
+        std::set<std::string> allowed = configured;
+        if (index < supported_diameters.size() && !supported_diameters[index].empty()) {
+            const std::set<std::string> native = parse_supported(supported_diameters[index]);
+            allowed.clear();
+            std::set_intersection(native.begin(), native.end(), configured.begin(), configured.end(),
+                                  std::inserter(allowed, allowed.end()));
+        }
+        if (allowed.empty()) {
+            selected->values[index].clear();
+            continue;
+        }
+
+        const std::string normalized = format_diameter_to_str(string_to_double_decimal_point(selected->values[index].c_str()));
+        if (allowed.count(normalized) != 0) {
+            selected->values[index] = normalized;
+            continue;
+        }
+        selected->values[index] = *std::min_element(allowed.begin(), allowed.end(),
+            [](const std::string &lhs, const std::string &rhs) {
+                return string_to_double_decimal_point(lhs.c_str()) < string_to_double_decimal_point(rhs.c_str());
+            });
+    }
+    sync_mixed_filament_nozzle_diameters(config);
+    return true;
+}
+
+float nozzle_diameter_for_filament(const ConfigBase &config, unsigned int filament_id)
+{
+    if (filament_id != 0) {
+        const size_t fil_idx = filament_id - 1;
+        if (const auto *selected = config.option<ConfigOptionStrings>("filament_diameter_map")) {
+            if (fil_idx < selected->values.size() && !selected->values[fil_idx].empty() &&
+                selected->values[fil_idx].find(';') == std::string::npos) {
+                const double diameter = string_to_double_decimal_point(selected->values[fil_idx].c_str());
+                if (diameter > 0.0)
+                    return float(diameter);
+            }
+        }
+    }
+
+    const size_t nozzle_idx = (filament_id == 0) ? 0 : filament_id - 1;
+    if (const auto *nozzles = config.option<ConfigOptionFloats>("nozzle_diameter")) {
+        if (!nozzles->values.empty())
+            return float(nozzles->get_at(nozzle_idx));
+    }
+    return 0.f;
+}
+
+float nozzle_diameter_for_filament(const PrintConfig &config, unsigned int filament_id)
+{
+    return nozzle_diameter_for_filament(static_cast<const ConfigBase &>(config), filament_id);
+}
+
+double wipe_tower_estimate_layer_height(const ConfigBase &config, const std::vector<int> &filaments)
+{
+    const ConfigOption *layer_height_opt = config.option("layer_height");
+    const double        layer_height     = layer_height_opt ? layer_height_opt->getFloat() : 0.08;
+    double              sizing_height    = layer_height;
+    // Multi-diameter slicing pins the layer grid to the 0.2 nozzle, so a 0.4 preset's 0.2 mm
+    // layer is cut into 0.1 mm steps. WipeTower::plan_toolchange() sizes the tower from that
+    // physical height. A nozzle that cannot merge those steps back up to the authored height
+    // (a 0.2 nozzle tops out at 0.14 mm) keeps the fine grid, and dividing by the authored
+    // height makes the estimate too small. Plates whose nozzles all merge back keep it.
+    if (layer_height > EPSILON && multi_nozzle_diameter_mode_enabled(config)) {
+        const int    subdivision = std::max(1, layer_grid_subdivision(config));
+        const double base_height = layer_height / double(subdivision);
+        const double grid_nozzle = layer_grid_nozzle_diameter(config);
+        for (int filament_id : filaments) {
+            if (filament_id <= 0)
+                continue;
+            const double nozzle = nozzle_diameter_for_filament(config, unsigned(filament_id));
+            if (nozzle <= EPSILON)
+                continue;
+            const double band_height =
+                double(adaptive_layer_band_size(nozzle, grid_nozzle, base_height)) * base_height;
+            if (band_height + EPSILON < layer_height) {
+                sizing_height = base_height;
+                break;
+            }
+        }
+    }
+    return sizing_height;
+}
+
+double primary_nozzle_diameter(const ConfigBase &config)
+{
+    if (const auto *opt = config.option<ConfigOptionString>("printer_variant")) {
+        const double variant = string_to_double_decimal_point(opt->value.c_str());
+        if (variant > 0.0)
+            return variant;
+    }
+    if (const auto *diam = config.option<ConfigOptionFloatsNullable>("nozzle_diameter")) {
+        if (!diam->values.empty())
+            return diam->values.front();
+    }
+    return 0.0;
 }
 
 size_t get_filament_config_idx(const GCodeConfig &config, unsigned int filament_id)
@@ -241,7 +823,8 @@ static t_config_enum_values s_keys_map_InfillPattern {
     { "crosszag",           ipCrossZag },
     { "lockedzag",          ipLockedZag },
     { "2dlattice",          ip2DLattice  },
-    { "ironingarchimedeanspiral", ipIroningArchimedeanSpiral }
+    { "ironingarchimedeanspiral", ipIroningArchimedeanSpiral },
+    { "globalmonotonicline", ipGlobalMonotonicLine }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(InfillPattern)
 
@@ -252,6 +835,21 @@ static t_config_enum_values s_keys_map_IroningType {
     { "solid",          int(IroningType::AllSolid) }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(IroningType)
+
+static t_config_enum_values s_keys_map_ConformalStagger {
+    { "none",       int(ConformalStagger::None) },
+    { "halfstep",   int(ConformalStagger::HalfStep) },
+    { "orthogonal", int(ConformalStagger::Orthogonal) },
+    { "alternate",  int(ConformalStagger::Alternate) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(ConformalStagger)
+
+static t_config_enum_values s_keys_map_ConformalPole {
+    { "layer",  int(ConformalPole::Layer) },
+    { "axis",   int(ConformalPole::Axis) },
+    { "bezier", int(ConformalPole::Bezier) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(ConformalPole)
 
 //BBS:
 static t_config_enum_values s_keys_map_TopOneWallType {
@@ -392,6 +990,12 @@ static const t_config_enum_values s_keys_map_TimelapseType = {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(TimelapseType)
 
+static const t_config_enum_values s_keys_map_SideScrapeFace = {
+    {"left_right", sssfLeftRight},
+    {"front_back", sssfFrontBack}
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(SideScrapeFace)
+
 static const t_config_enum_values s_keys_map_DraftShield = {
     { "disabled", dsDisabled },
     { "limited",  dsLimited  },
@@ -441,7 +1045,8 @@ static const t_config_enum_values s_keys_map_BedType = {
     { "Engineering Plate",  btEP  },
     { "High Temp Plate",    btPEI  },
     { "Textured PEI Plate", btPTE },
-    {"Supertack Plate",     btSuperTack}
+    {"Supertack Plate",     btSuperTack},
+    { "3D Effect Plate",    bt3DEffect }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(BedType)
 
@@ -502,6 +1107,7 @@ static const t_config_enum_values s_keys_map_NozzleVolumeType = {
     { "Standard",  nvtStandard },
     { "High Flow", nvtHighFlow },
     { "TPU High Flow", nvtTPUHighFlow },
+    { "TPU285", nvtTPU285},
     { "Hybrid", nvtHybrid},
     { "E3D High Flow", nvtE3DHighFlow }
 };
@@ -557,13 +1163,13 @@ std::string get_extruder_variant_string(ExtruderType extruder_type, NozzleVolume
     std::string variant_string;
 
     if (extruder_type > etMaxExtruderType) {
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", unsupported ExtruderType=%1%")%extruder_type;
+        BOOST_LOG_TRIVIAL(error) << boost::format("unsupported ExtruderType=%1%")%extruder_type;
         //extruder_type = etDirectDrive;
         return variant_string;
     }
     auto nozzle_volume_types = get_valid_nozzle_volume_type();
     if (nozzle_volume_types.count(nozzle_volume_type) == 0) {
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", unsupported NozzleVolumeType=%1%")%nozzle_volume_type;
+        BOOST_LOG_TRIVIAL(error) << boost::format("unsupported NozzleVolumeType=%1%")%nozzle_volume_type;
         //extruder_type = etDirectDrive;
         return variant_string;
     }
@@ -610,11 +1216,23 @@ int get_config_index_base(NozzleVolumeType volume_type, ExtruderType extruder_ty
     return 0;
 }
 
+int find_printer_variant_index(const DynamicPrintConfig &printer_config, const std::string &filament_variant)
+{
+    const auto *printer_variants = printer_config.option<ConfigOptionStrings>("printer_extruder_variant");
+    if (!printer_variants || filament_variant.empty())
+        return -1;
+    for (size_t i = 0; i < printer_variants->values.size(); ++i) {
+        if (printer_variants->values[i] == filament_variant)
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
 
 std::string get_nozzle_volume_type_string(NozzleVolumeType nozzle_volume_type)
 {
-    if (nozzle_volume_type > nvtMaxNozzleVolumeType) {
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", unsupported NozzleVolumeType=%1%") % nozzle_volume_type;
+    if (int(nozzle_volume_type) < 0 || nozzle_volume_type >= nvtCount) {
+        BOOST_LOG_TRIVIAL(error) << boost::format("unsupported NozzleVolumeType=%1%") % nozzle_volume_type;
         return "";
     }
     return s_keys_names_NozzleVolumeType[nozzle_volume_type];
@@ -727,28 +1345,19 @@ void sync_nozzle_volume_type_to_extruder_count(DynamicPrintConfig &cfg, bool cli
     if (nvt->values.size() >= ec)
         return;
 
-    auto *def_opt = dynamic_cast<const ConfigOptionEnumsGeneric *>(cfg.option("default_nozzle_volume_type"));
+    auto coarse_default = [&cfg](size_t i) { return int(get_extruder_default_nozzle_volume_type(cfg, int(i))); };
 
     if (!cli_specified_nozzle_volume_type) {
         nvt->values.resize(ec);
-        for (size_t i = 0; i < ec; ++i) {
-            if (def_opt && !def_opt->values.empty())
-                nvt->values[i] = (i < def_opt->values.size()) ? def_opt->values[i] : def_opt->values.back();
-            else
-                nvt->values[i] = int(NozzleVolumeType::nvtStandard);
-        }
-        BOOST_LOG_TRIVIAL(info) << boost::format("sync_nozzle_volume_type_to_extruder_count: nozzle_volume_type from default_nozzle_volume_type, extruders=%1%") % ec;
+        for (size_t i = 0; i < ec; ++i)
+            nvt->values[i] = coarse_default(i);
+        BOOST_LOG_TRIVIAL(info) << boost::format("nozzle_volume_type from default_nozzle_volume_type, extruders=%1%") % ec;
         return;
     }
 
-    while (nvt->values.size() < ec) {
-        const size_t i = nvt->values.size();
-        int           v  = int(NozzleVolumeType::nvtStandard);
-        if (def_opt && !def_opt->values.empty())
-            v = (i < def_opt->values.size()) ? def_opt->values[i] : def_opt->values.back();
-        nvt->values.push_back(v);
-    }
-    BOOST_LOG_TRIVIAL(info) << boost::format("sync_nozzle_volume_type_to_extruder_count: padded CLI nozzle_volume_type to extruder count %1%") % ec;
+    while (nvt->values.size() < ec)
+        nvt->values.push_back(coarse_default(nvt->values.size()));
+    BOOST_LOG_TRIVIAL(info) << boost::format("padded CLI nozzle_volume_type to extruder count %1%") % ec;
 }
 
 std::vector<std::map<int, int>> get_extruder_ams_count(const std::vector<std::string>& strs)
@@ -773,6 +1382,48 @@ std::vector<std::map<int, int>> get_extruder_ams_count(const std::vector<std::st
     return extruder_ams_counts;
 }
 
+int get_effective_ams_nozzle_idx(const ConfigBase& config)
+{
+    // Static machine config: physical slot reserved for the AMS-fed nozzle (-1 means the model has
+    // no AMS slot at all, e.g. an all-fixed multi-nozzle machine).
+    const auto* ams_idx_opt = dynamic_cast<const ConfigOptionInts*>(config.option("ams_nozzle_idx"));
+    int ams_idx = (ams_idx_opt && !ams_idx_opt->values.empty()) ? ams_idx_opt->get_at(0) : -1;
+    if (ams_idx < 0)
+        return -1;
+
+    // Runtime: an AMS-capable model may currently have no AMS connected. In that case every nozzle
+    // (including the AMS slot) is a fixed nozzle, so report -1 to make both the UI and the grouping
+    // take the "all fixed nozzles" path consistently.
+    // An AMS with no nozzle on its slot cannot feed anything either, so it counts as no AMS too.
+    const auto* nozzle_slot_opt = dynamic_cast<const ConfigOptionInts*>(config.option("extruder_nozzle_slot"));
+    if (nozzle_slot_opt && !nozzle_slot_opt->values.empty() &&
+        std::find(nozzle_slot_opt->values.begin(), nozzle_slot_opt->values.end(), ams_idx) == nozzle_slot_opt->values.end())
+        return -1;
+
+    const auto* ams_count_opt = dynamic_cast<const ConfigOptionStrings*>(config.option("extruder_ams_count"));
+    if (!ams_count_opt)
+        return ams_idx; // missing data: stay permissive and keep the configured slot
+    const auto counts = get_extruder_ams_count(ams_count_opt->values);
+    for (const auto& ext : counts)
+        for (const auto& slot : ext)
+            if (slot.second > 0)
+                return ams_idx;
+    return -1;
+}
+
+bool is_single_ext_multi_nozzle(const ConfigBase& config)
+{
+    const auto* hotend_as_extruder = config.option<ConfigOptionBool>("handle_hotend_as_extruder");
+    if (!hotend_as_extruder || !hotend_as_extruder->value)
+        return false;
+    const auto* nozzle_diameters = config.option<ConfigOptionFloatsNullable>("nozzle_diameter");
+    if (!nozzle_diameters || nozzle_diameters->size() != 1)
+        return false;
+    const auto* max_nozzle_count = config.option<ConfigOptionIntsNullable>("extruder_max_nozzle_count");
+    return max_nozzle_count && std::any_of(max_nozzle_count->values.begin(), max_nozzle_count->values.end(),
+                                           [](int v) { return v > 1; });
+}
+
 std::vector<std::map<NozzleVolumeType,int>> get_extruder_nozzle_stats(const std::vector<std::string>& strs)
 {
     std::vector<std::map<NozzleVolumeType,int>> extruder_nozzle_counts;
@@ -788,7 +1439,7 @@ std::vector<std::map<NozzleVolumeType,int>> get_extruder_nozzle_stats(const std:
             std::vector<std::string> attr;
             boost::algorithm::split(attr, nozzle_info, boost::is_any_of("#"));
             if (attr.size() < 2) {
-                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", malformed nozzle stat entry \"%1%\", skipped") % nozzle_info;
+                BOOST_LOG_TRIVIAL(error) << boost::format("malformed nozzle stat entry \"%1%\", skipped") % nozzle_info;
                 continue;
             }
 
@@ -797,7 +1448,7 @@ std::vector<std::map<NozzleVolumeType,int>> get_extruder_nozzle_stats(const std:
             if (type_iter != s_keys_map_NozzleVolumeType.end())
                 volume_type = NozzleVolumeType(type_iter->second);
             else
-                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", unknown NozzleVolumeType \"%1%\", fall back to Standard") % attr[0];
+                BOOST_LOG_TRIVIAL(error) << boost::format("unknown NozzleVolumeType \"%1%\", fall back to Standard") % attr[0];
             int nozzle_count = std::atoi(attr[1].c_str());
             // Accumulate so that several unknown types collapsing onto Standard keep the total count.
             nozzle_count_map[volume_type] += nozzle_count;
@@ -823,6 +1474,71 @@ std::vector<std::string> save_extruder_ams_count_to_string(const std::vector<std
         extruder_ams_count_str.push_back(oss.str());
     }
     return extruder_ams_count_str;
+}
+
+NozzleVolumeType nozzle_volume_type_from_string(const std::string &name)
+{
+    auto iter = s_keys_map_NozzleVolumeType.find(name);
+    if (iter != s_keys_map_NozzleVolumeType.end())
+        return NozzleVolumeType(iter->second);
+    return nvtStandard;
+}
+
+// Default volume types of one extruder's physical nozzle slots, in physical order. Lists no longer than
+// the extruder count hold one value per extruder (extruders past the list reuse its last value); a list
+// as long as all slots of all extruders holds one value per slot; any other length warns and yields Standard.
+static std::vector<NozzleVolumeType> default_nozzle_volume_slots(const ConfigBase &config, int extruder_id)
+{
+    const auto *diameters      = dynamic_cast<const ConfigOptionFloatsNullable *>(config.option("nozzle_diameter"));
+    const auto *max_counts     = dynamic_cast<const ConfigOptionIntsNullable *>(config.option("extruder_max_nozzle_count"));
+    const int   extruder_count = diameters ? int(diameters->values.size()) : 1;
+    if (extruder_id < 0 || extruder_id >= extruder_count) return {};
+
+    auto slot_count = [max_counts](int eid) {
+        if (!max_counts || eid >= int(max_counts->values.size()) || max_counts->is_nil(eid)) return 1;
+        return std::max(1, max_counts->values[eid]);
+    };
+
+    std::vector<NozzleVolumeType> slots(slot_count(extruder_id), nvtStandard);
+    const auto *opt   = dynamic_cast<const ConfigOptionEnumsGeneric *>(config.option("default_nozzle_volume_type"));
+    const int   count = opt ? int(opt->values.size()) : 0;
+    if (count == 0) return slots;
+
+    if (count <= extruder_count) {
+        std::fill(slots.begin(), slots.end(), NozzleVolumeType(opt->values[std::min(extruder_id, count - 1)]));
+        return slots;
+    }
+
+    int offset = 0, total = 0;
+    for (int eid = 0; eid < extruder_count; ++eid) {
+        if (eid == extruder_id) offset = total;
+        total += slot_count(eid);
+    }
+    if (count != total) {
+        const auto *model = dynamic_cast<const ConfigOptionString *>(config.option("printer_model"));
+        BOOST_LOG_TRIVIAL(warning) << boost::format("default_nozzle_volume_type has %1% values, expected 1, %2% or %3%, machine: %4%")
+                                          % count % extruder_count % total % (model ? model->value : std::string("unknown"));
+        return slots;
+    }
+    for (size_t slot = 0; slot < slots.size(); ++slot)
+        slots[slot] = NozzleVolumeType(opt->values[offset + slot]);
+    return slots;
+}
+
+// Coarse per-extruder default: the extruder's slot defaults collapsed to one type (uniform -> that type,
+// mixed -> Hybrid). Matches the coarse mirror PresetBundle::apply_nozzle_volume_types derives from the slots.
+NozzleVolumeType get_extruder_default_nozzle_volume_type(const ConfigBase &config, int extruder_id)
+{
+    const std::vector<NozzleVolumeType> slots = default_nozzle_volume_slots(config, extruder_id);
+    if (slots.empty()) return nvtStandard;
+    const bool uniform = std::all_of(slots.begin(), slots.end(), [&slots](NozzleVolumeType vt) { return vt == slots.front(); });
+    return uniform ? slots.front() : nvtHybrid;
+}
+
+NozzleVolumeType get_default_nozzle_volume_type(const ConfigBase &config, int extruder_id, int nozzle_id)
+{
+    const std::vector<NozzleVolumeType> slots = default_nozzle_volume_slots(config, extruder_id);
+    return nozzle_id >= 0 && nozzle_id < int(slots.size()) ? slots[nozzle_id] : nvtStandard;
 }
 
 NozzleVolumeType convert_to_nvt_type(const std::string &variant_str) {
@@ -852,8 +1568,14 @@ NozzleVolumeType convert_to_nvt_type(const std::string &variant_str) {
 
 bool is_nozzle_printable_for_filament(NozzleVolumeType machine_nvt, const std::vector<std::string> &filament_variants, bool variants_are_complete)
 {
-    if (!variants_are_complete)
-        return true;
+    if (!variants_are_complete) {
+        // A custom / third-party filament's variant list may be partial, so ordinary nozzles stay
+        // allowed. TPU285 is the dedicated 2.85mm path though: a filament declaring it (copied from a
+        // TPU285 base filament) prints only there, and no other filament may use it.
+        const bool declares_tpu285 = std::any_of(filament_variants.begin(), filament_variants.end(),
+            [](const std::string &variant) { return convert_to_nvt_type(variant) == nvtTPU285; });
+        return declares_tpu285 == (machine_nvt == nvtTPU285);
+    }
 
     for (const std::string &variant : filament_variants) {
         if (convert_to_nvt_type(variant) == machine_nvt)
@@ -925,8 +1647,8 @@ void DynamicPrintConfig::repair_invalid_filament_extrusion_parameters()
 
             const double repaired = filled > 0. ? filled : parameter.fallback;
 
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__
-                << boost::format(": repaired invalid %1% at index %2% (filament %3%, variant '%4%') -> %5%")
+            BOOST_LOG_TRIVIAL(warning)
+                << boost::format("repaired invalid %1% at index %2% (filament %3%, variant '%4%') -> %5%")
                    % parameter.key % i % filament_id % slot_variant % repaired;
             values[i] = repaired;
         }
@@ -1201,6 +1923,14 @@ void PrintConfigDef::init_fff_params()
     // the upper limit supported by machine currently is 350
     // limit to the max with some margin
     const int max_temp = 360;
+    // Lowest nozzle print temperature accepted. Not a material property, a product decision:
+    // below ~190°C most filaments are soft but flow too poorly to print reliably, and the lowest
+    // recommended range of any official filament starts at 175°C (PE / PE-CF), so 165 keeps a
+    // margin under it. Values typed below it are reset in the GUI.
+    // Known limitation: a value already stored below it (older user presets or projects) is kept and
+    // used for slicing, but the settings field shows it clamped to 165 and writes 165 back once the
+    // field loses focus. No bundled profile goes below it.
+    const int min_print_temp = 165;
 
     def = this->add("reduce_crossing_wall", coBool);
     def->label = L("Avoid crossing wall");
@@ -1286,6 +2016,16 @@ void PrintConfigDef::init_fff_params()
     def->max        = 120;
     def->set_default_value(new ConfigOptionInts{45});
 
+    def             = this->add("effect_plate_temp", coInts);
+    def->label      = L("Other layers");
+    def->tooltip    = L("Bed temperature for layers except the initial one. "
+                     "Value 0 means the filament does not support to print on the 3D Effect Plate");
+    def->sidetext   = "°C";
+    def->full_label = L("Bed temperature");
+    def->min        = 0;
+    def->max        = 120;
+    def->set_default_value(new ConfigOptionInts{45});
+
     def = this->add("supertack_plate_temp_initial_layer", coInts);
     def->label = L("Initial layer");
     def->full_label = L("Initial layer bed temperature");
@@ -1336,6 +2076,16 @@ void PrintConfigDef::init_fff_params()
     def->max        = 120;
     def->set_default_value(new ConfigOptionInts{45});
 
+    def             = this->add("effect_plate_temp_initial_layer", coInts);
+    def->label      = L("Initial layer");
+    def->full_label = L("Initial layer bed temperature");
+    def->tooltip    = L("Bed temperature of the initial layer. "
+                     "Value 0 means the filament does not support to print on the 3D Effect Plate");
+    def->sidetext   = "°C";
+    def->min        = 0;
+    def->max        = 120;
+    def->set_default_value(new ConfigOptionInts{45});
+
     def = this->add("curr_bed_type", coEnum);
     def->label = L("Bed type");
     def->tooltip = L("Bed types supported by the printer");
@@ -1346,11 +2096,13 @@ void PrintConfigDef::init_fff_params()
     def->enum_values.emplace_back("High Temp Plate");
     def->enum_values.emplace_back("Textured PEI Plate");
     def->enum_values.emplace_back("Supertack Plate");
+    def->enum_values.emplace_back("3D Effect Plate");
     def->enum_labels.emplace_back(L("Cool Plate"));
     def->enum_labels.emplace_back(L("Engineering Plate"));
     def->enum_labels.emplace_back(L("Smooth PEI Plate / High Temp Plate"));
     def->enum_labels.emplace_back(L("Textured PEI Plate"));
     def->enum_labels.emplace_back(L("Bambu Cool Plate SuperTack"));
+    def->enum_labels.emplace_back(L("3D Effect Plate"));
     def->set_default_value(new ConfigOptionEnum<BedType>(btPC));
 
     // BBS
@@ -1537,6 +2289,19 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionPercent(100));
 
+    def = this->add("internal_bridge_density", coPercent);
+    def->label = L("Internal bridge density");
+    def->category = L("Quality");
+    def->tooltip = L("Controls the spacing of internal bridge lines. Internal bridges provide intermediate support "
+                     "between sparse infill and top solid infill, so their density can strongly affect top surface quality. "
+                     "Higher values place the lines closer together, while lower values increase the spacing. "
+                     "The existing internal bridge spacing is preserved at 100%.");
+    def->sidetext = "%";
+    def->min = 10;
+    def->max = 125;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionPercent(100));
+
     def = this->add("counterbore_hole_bridging", coEnum);
     def->label = L("Bridge counterbore holes");
     def->category = L("Quality");
@@ -1575,6 +2340,121 @@ void PrintConfigDef::init_fff_params()
     def->max = 2;
     def->mode = comDevelop;
     def->set_default_value(new ConfigOptionFloat(1));
+
+    def = this->add("set_other_flow_ratios", coBool);
+    def->label = L("Set other flow ratios");
+    def->category = L("Advanced");
+    def->tooltip = L("Change flow ratios for other extrusion path types separately for each nozzle.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("first_layer_flow_ratio", coFloats);
+    def->label = L("First layer flow ratio");
+    def->category = L("Advanced");
+    def->gui_type = ConfigOptionDef::GUIType::multi_variant;
+    def->tooltip = L("This factor affects the amount of material on the first layer for the extrusion path roles listed in this section.\n\n"
+                     "For the first layer, each applicable path's flow ratio is multiplied by this value. Brims and skirts are not affected.");
+    def->min = 0;
+    def->max = 2;
+    def->mode = comAdvanced;
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{1});
+
+    def = this->add("outer_wall_flow_ratio", coFloats);
+    def->label = L("Outer wall flow ratio");
+    def->category = L("Advanced");
+    def->gui_type = ConfigOptionDef::GUIType::multi_variant;
+    def->tooltip = L("This factor affects the amount of material for outer walls.\n\n"
+                     "The actual outer wall flow is multiplied by this value.");
+    def->min = 0;
+    def->max = 2;
+    def->mode = comAdvanced;
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{1});
+
+    def = this->add("inner_wall_flow_ratio", coFloats);
+    def->label = L("Inner wall flow ratio");
+    def->category = L("Advanced");
+    def->gui_type = ConfigOptionDef::GUIType::multi_variant;
+    def->tooltip = L("This factor affects the amount of material for inner walls.\n\n"
+                     "The actual inner wall flow is multiplied by this value.");
+    def->min = 0;
+    def->max = 2;
+    def->mode = comAdvanced;
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{1});
+
+    def = this->add("overhang_flow_ratio", coFloats);
+    def->label = L("Overhang flow ratio");
+    def->category = L("Advanced");
+    def->gui_type = ConfigOptionDef::GUIType::multi_variant;
+    def->tooltip = L("This factor affects the amount of material for overhang walls.\n\n"
+                     "The actual overhang wall flow is multiplied by this value.");
+    def->min = 0;
+    def->max = 2;
+    def->mode = comAdvanced;
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{1});
+
+    def = this->add("sparse_infill_flow_ratio", coFloats);
+    def->label = L("Sparse infill flow ratio");
+    def->category = L("Advanced");
+    def->gui_type = ConfigOptionDef::GUIType::multi_variant;
+    def->tooltip = L("This factor affects the amount of material for sparse infill.\n\n"
+                     "The actual sparse infill flow is multiplied by this value.");
+    def->min = 0;
+    def->max = 2;
+    def->mode = comAdvanced;
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{1});
+
+    def = this->add("internal_solid_infill_flow_ratio", coFloats);
+    def->label = L("Internal solid infill flow ratio");
+    def->category = L("Advanced");
+    def->gui_type = ConfigOptionDef::GUIType::multi_variant;
+    def->tooltip = L("This factor affects the amount of material for internal solid infill.\n\n"
+                     "The actual internal solid infill flow is multiplied by this value.");
+    def->min = 0;
+    def->max = 2;
+    def->mode = comAdvanced;
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{1});
+
+    def = this->add("gap_fill_flow_ratio", coFloats);
+    def->label = L("Gap fill flow ratio");
+    def->category = L("Advanced");
+    def->gui_type = ConfigOptionDef::GUIType::multi_variant;
+    def->tooltip = L("This factor affects the amount of material used to fill gaps.\n\n"
+                     "The actual gap fill flow is multiplied by this value.");
+    def->min = 0;
+    def->max = 2;
+    def->mode = comAdvanced;
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{1});
+
+    def = this->add("support_flow_ratio", coFloats);
+    def->label = L("Support flow ratio");
+    def->category = L("Advanced");
+    def->gui_type = ConfigOptionDef::GUIType::multi_variant;
+    def->tooltip = L("This factor affects the amount of material for support.\n\n"
+                     "The actual support flow is multiplied by this value.");
+    def->min = 0;
+    def->max = 2;
+    def->mode = comAdvanced;
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{1});
+
+    def = this->add("support_interface_flow_ratio", coFloats);
+    def->label = L("Support interface flow ratio");
+    def->category = L("Advanced");
+    def->gui_type = ConfigOptionDef::GUIType::multi_variant;
+    def->tooltip = L("This factor affects the amount of material for support interfaces.\n\n"
+                     "The actual support interface flow is multiplied by this value.");
+    def->min = 0;
+    def->max = 2;
+    def->mode = comAdvanced;
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{1});
 
     def = this->add("top_one_wall_type", coEnum);
     def->label = L("Only one wall on top surfaces");
@@ -1736,14 +2616,25 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloatsNullable{ 100000. });
 
     def = this->add("bridge_speed", coFloats);
-    def->label = L("Bridge");
+    def->label = L("External");
     def->category = L("Speed");
-    def->tooltip = L("Speed of bridge and completely overhang wall");
+    def->tooltip = L("Speed of external bridges and completely overhanging walls");
     def->sidetext = L("mm/s");
     def->min = 0;
     def->mode = comAdvanced;
     def->nullable = true;
     def->set_default_value(new ConfigOptionFloatsNullable{25});
+
+    def = this->add("internal_bridge_speed", coFloatsOrPercents);
+    def->label = L("Internal");
+    def->category = L("Speed");
+    def->tooltip = L("Speed of internal bridges. If expressed as a percentage, it is calculated from the external bridge speed. The default is 150%.");
+    def->sidetext = L("mm/s or %");
+    def->ratio_over = "bridge_speed";
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsOrPercentsNullable{FloatOrPercent(150, true)});
 
     def = this->add("brim_width", coFloat);
     def->label = L("Brim width");
@@ -2001,6 +2892,23 @@ void PrintConfigDef::init_fff_params()
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionInts { 0 });
 
+    def = this->add("close_optional_fan_first_x_layers", coInts);
+    def->label = L("For the first");
+    def->tooltip = L("Set special optional auxiliary cooling fan for the first certain layers.");
+    def->sidetext = L("layers");
+    def->min = 0;
+    def->max = 100000;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionInts { 1 });
+
+    def = this->add("optional_fan_full_speed_layer", coInts);
+    def->label = L("Full fan speed at layer");
+    def->tooltip = L("Optional auxiliary fan speed will be ramped up linearly from layer \"For the first\" to maximum at layer \"Full fan speed at layer\". \"Full fan speed at layer\" will be ignored if lower than \"For the first\", in which case the fan will be running at maximum allowed speed at layer \"For the first\" + 1.");
+    def->min = 0;
+    def->max = 100000;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionInts { 0 });
+
     def = this->add("close_fan_the_first_x_layers", coInts);
     def->label = L("For the first");
     def->tooltip = L("Set special cooling fan for the first certain layers.The part cooling fan of the first layer used to be closed "
@@ -2024,6 +2932,14 @@ void PrintConfigDef::init_fff_params()
     def           = this->add("first_x_layer_fan_speed", coFloats);
     def->label    = L("Fan speed");
     def->tooltip  = L("Special auxiliary cooling fan speed, effective only for the first x layers");
+    def->sidetext = "%";
+    def->min      = 0;
+    def->max      = 100;
+    def->set_default_value(new ConfigOptionFloats{0});
+
+    def           = this->add("first_x_layer_optional_fan_speed", coFloats);
+    def->label    = L("Fan speed");
+    def->tooltip  = L("Special optional auxiliary cooling fan speed, effective only for the first x layers");
     def->sidetext = "%";
     def->min      = 0;
     def->max      = 100;
@@ -2136,6 +3052,7 @@ void PrintConfigDef::init_fff_params()
     def->enum_values.push_back("zig-zag");
     def->enum_values.push_back("monotonic");
     def->enum_values.push_back("monotonicline");
+    def->enum_values.push_back("globalmonotonicline");
     def->enum_values.push_back("alignedrectilinear");
     def->enum_values.push_back("hilbertcurve");
     def->enum_values.push_back("archimedeanchords");
@@ -2144,6 +3061,7 @@ void PrintConfigDef::init_fff_params()
     def->enum_labels.push_back(L("Rectilinear"));
     def->enum_labels.push_back(L("Monotonic"));
     def->enum_labels.push_back(L("Monotonic line"));
+    def->enum_labels.push_back(L("Global monotonic line"));
     def->enum_labels.push_back(L("Aligned Rectilinear"));
     def->enum_labels.push_back(L("Hilbert Curve"));
     def->enum_labels.push_back(L("Archimedean Chords"));
@@ -2220,6 +3138,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Line width of outer wall");
     def->sidetext = L("mm");
     def->min = 0;
+    def->max_literal = 10;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0));
 
@@ -2386,12 +3305,14 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("enable_pressure_advance", coBools);
     def->label = L("Enable pressure advance");
-    def->tooltip = L("Enable pressure advance, auto calibration result will be overwritten once enabled. Useless for Bambu Printer");
+    def->tooltip = L("Use the pressure advance value saved for the selected extruder and nozzle type in this filament profile. Applies after printer startup and each filament change, overriding automatic flow dynamics calibration. Leave disabled to use the printer's calibrated value for this extruder and nozzle type.");
+    def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBools{ false });
 
     def = this->add("pressure_advance", coFloats);
     def->label = L("Pressure advance");
-    def->tooltip = L("Pressure advance(Klipper) AKA Linear advance factor(Marlin). Useless for Bambu Printer");
+    def->tooltip = L("Pressure advance value for this filament and the selected extruder and nozzle type, also called the K factor on Bambu printers or linear advance on Marlin. Select Direct Drive or Bowden above to save a different value for each. Used when Enable pressure advance is checked.");
+    def->min = 0;
     def->max = 2;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloats{ 0.02 });
@@ -2430,7 +3351,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Default line width if some line width is set to be zero");
     def->sidetext = L("mm");
     def->min = 0;
-    def->max = 10;
+    def->max_literal = 10;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.4));
 
@@ -2702,9 +3623,16 @@ void PrintConfigDef::init_fff_params()
     def->nullable = true;
     def->set_default_value(new ConfigOptionFloatsNullable{2});
 
+    def = this->add("hotend_cooling_rate_on_rack", coFloats);
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{2});
+
     def = this->add("hotend_heating_rate", coFloats);
     def->nullable = true;
     def->set_default_value(new ConfigOptionFloatsNullable{2});
+
+    def = this->add("min_temperature_when_ec", coFloats);
+    def->set_default_value(new ConfigOptionFloats{-1}); // negative: no extra floor; >= 0: idle floor in C
 
     def = this->add("enable_pre_heating", coBool);
     def->set_default_value(new ConfigOptionBool(false));
@@ -2906,6 +3834,12 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionFloats{10});
 
+    def          = this->add("filament_idle_travel_cooling_enabled", coBools);
+    def->label   = L("Idle travel cooling");
+    def->tooltip = L("When filament change length is zero, perform idle travel cooling to help the nozzle cool down. Disabling this will turn off the heater directly without idle travel, which saves print time but may cause stringing for some materials.");
+    def->mode    = comAdvanced;
+    def->set_default_value(new ConfigOptionBools{true});
+
     def          = this->add("filament_is_support", coBools);
     def->label   = L("Support material");
     def->tooltip = L("Support material is commonly used to print support and support interface");
@@ -2936,6 +3870,17 @@ void PrintConfigDef::init_fff_params()
                      "When enabled, the sub-layer ratios vary linearly across layers.");
     def->mode    = comDevelop;
     def->set_default_value(new ConfigOptionBools{false});
+
+    def          = this->add("filament_prime_tower_speed_factor_curve", coStrings);
+    def->label   = L("Prime tower speed factor curve");
+    def->tooltip = L("Controls the speed factor ramp when priming on the wipe tower after a tool change. "
+                     "Enter comma-separated multipliers of the target speed, one per wipe line. "
+                     "For example: \"0.33,0.375,0.458,0.875,0.875\" means the 1st line runs at 33%, "
+                     "the 2nd at 37.5%, and so on. If fewer than 5 values are given, the last value "
+                     "is reused for remaining lines. Each value is clamped to 0.01 ~ 5.0. "
+                     "Leave empty to use the built-in default curve (0.33, 0.375, 0.458, 0.875, 0.875).");
+    def->mode    = comDevelop;
+    def->set_default_value(new ConfigOptionStrings{""});
 
     def          = this->add("filament_mixed_gradient_range", coStrings);
     def->label   = L("Mixed filament gradient range");
@@ -3003,6 +3948,12 @@ void PrintConfigDef::init_fff_params()
     def->min      = 1.0;
     def->mode     = comSimple;
     def->set_default_value(new ConfigOptionFloats{60.});
+
+    def = this->add("filament_pre_heating_enabled", coBools);
+    def->label   = L("Pre-heating when extruder change");
+    def->tooltip = L("Pre-heat the hotend during the idle period before an extruder change.");
+    def->mode    = comAdvanced;
+    def->set_default_value(new ConfigOptionBools{true});
 
     def = this->add("filament_preheat_temperature_delta", coFloats);
     def->label = L("Preheat temperature delta");
@@ -3072,6 +4023,16 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("The material softens at this temperature, so when the bed temperature is equal to or greater than it, it's highly recommended to open the front door and/or remove the upper glass to avoid cloggings.");
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionInts{ 100 });
+
+    // BBS: per-filament safe hotend temperature for fin extrusion, also accessible in custom G-code via {fins_extrude_safe_temp[...]}.
+    def = this->add("fins_extrude_safe_temp", coInts);
+    def->label = L("Fin extrude safe temperature");
+    def->tooltip = L("Safe hotend temperature for fin extrusion. 0 means disabled. Accessible in custom G-code via fins_extrude_safe_temp.");
+    def->sidetext = "°C";
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 350;
+    def->set_default_value(new ConfigOptionInts{ 0 });
 
     def          = this->add("filament_ramming_travel_time", coFloats);
     def->label   = L("Extruder change");
@@ -3423,6 +4384,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Line width of initial layer");
     def->sidetext = L("mm");
     def->min = 0;
+    def->max_literal = 10;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.4));
 
@@ -3434,6 +4396,7 @@ void PrintConfigDef::init_fff_params()
                      "of initial layer. Zero means to use the line width of initial layer.");
     def->sidetext = L("mm");
     def->min = 0;
+    def->max_literal = 10;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0));
 
@@ -3476,7 +4439,7 @@ void PrintConfigDef::init_fff_params()
     def->full_label = L("Initial layer nozzle temperature");
     def->tooltip = L("Nozzle temperature to print initial layer when using this filament");
     def->sidetext = "°C";
-    def->min = 0;
+    def->min = min_print_temp;
     def->max = max_temp;
     def->nullable = true;
     def->set_default_value(new ConfigOptionIntsNullable { 200 });
@@ -3709,25 +4672,6 @@ void PrintConfigDef::init_fff_params()
     // def->mode = comSimple;
     // def->set_default_value(new ConfigOptionBool(false));
 
-    def = this->add("nozzle_type", coEnums);
-    def->label = L("Nozzle type");
-    def->tooltip = L("The metallic material of nozzle. This determines the abrasive resistance of nozzle, and "
-                     "what kind of filament can be printed");
-    def->enum_keys_map = &ConfigOptionEnum<NozzleType>::get_enum_values();
-    def->enum_values.push_back("undefine");
-    def->enum_values.push_back("hardened_steel");
-    def->enum_values.push_back("stainless_steel");
-    def->enum_values.push_back("tungsten_carbide");
-    def->enum_values.push_back("brass");
-    def->enum_labels.push_back(L("Undefine"));
-    def->enum_labels.push_back(L("Hardened steel"));
-    def->enum_labels.push_back(L("Stainless steel"));
-    def->enum_labels.push_back(L("Tungsten carbide"));
-    def->enum_labels.push_back(L("Brass"));
-    def->mode = comDevelop;
-    def->nullable = true;
-    def->set_default_value(new ConfigOptionEnumsGenericNullable({ ntUndefine }));
-
     def = this->add("printer_structure", coEnum);
     def->label = L("Printer structure");
     def->tooltip = L("The physical arrangement and components of a printing device");
@@ -3745,6 +4689,14 @@ void PrintConfigDef::init_fff_params()
     def->mode = comDevelop;
     def->set_default_value(new ConfigOptionEnum<PrinterStructure>(psUndefine));
 
+    def = this->add("default_wipe_tower_pos", coPoint);
+    def->label = L("Default wipe tower position");
+    def->tooltip = L("Normalized default position of the wipe tower, each axis in [0,1] relative to bed width/depth.");
+    def->mode = comDevelop;
+    // Legacy default for CoreXY: absolute (165, 250) on 256x256 bed → normalized (165/256, 250/256) ≈ (0.644, 0.977).
+    // I3 machines override this in their profiles (e.g. "0.0x1.0" for left-back corner).
+    def->set_default_value(new ConfigOptionPoint(Vec2d(0.644, 0.977)));
+
     def = this->add("best_object_pos", coPoint);
     def->label = L("Best object position");
     def->tooltip = L("Best auto arranging position in range [0,1] w.r.t. bed shape.");
@@ -3756,6 +4708,33 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Enable this option if machine has auxiliary part cooling fan");
     def->mode = comDevelop;
     def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("sync_auxiliary_fan_to_second_fan", coBool);
+    def->label = L("Sync auxiliary fan to second fan");
+    def->tooltip = L("Enable this if the printer has a second auxiliary part cooling fan that should use the same speed as the auxiliary fan");
+    def->mode = comDevelop;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("aux_fan_independent_control", coBool);
+    def->label = L("Independent optional auxiliary fan control");
+    def->tooltip = L("Enable this if the printer has an optional auxiliary part cooling fan that can be adjusted separately from the standard one");
+    def->mode = comDevelop;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("aux_fan_standard_side", coEnum);
+    def->label = L("Standard auxiliary fan side");
+    def->tooltip = L("Physical side of the standard auxiliary part cooling fan. Only used to tell the two fans apart in the user interface");
+    def->enum_keys_map = &ConfigOptionEnum<FanDirection>::get_enum_values();
+    def->enum_values.push_back("undefine");
+    def->enum_values.push_back("left");
+    def->enum_values.push_back("right");
+    def->enum_values.push_back("both");
+    def->enum_labels.push_back(L("Undefine"));
+    def->enum_labels.push_back(L("Left"));
+    def->enum_labels.push_back(L("Right"));
+    def->enum_labels.push_back(L("Both"));
+    def->mode = comDevelop;
+    def->set_default_value(new ConfigOptionEnum<FanDirection>(fdRight));
 
     def = this->add("fan_direction", coEnum);
     def->label = L("Fan direction");
@@ -3915,6 +4894,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip  = L("Adjust the line width of the selected skin paths.");
     def->sidetext = L("mm");
     def->min      = 0;
+    def->max_literal = 10;
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.4));
 
@@ -3924,8 +4904,91 @@ void PrintConfigDef::init_fff_params()
     def->tooltip  = L("Adjust the line width of the selected skeleton paths.");
     def->sidetext = L("mm");
     def->min      = 0;
+    def->max_literal = 10;
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.4));
+
+    def           = this->add("conformal_infill", coBool);
+    def->label    = L("Conformal infill");
+    def->category = L("Strength");
+    def->tooltip  = L("Make sparse infill follow each layer's outline instead of using one set of parallel lines. "
+                      "On elongated or curved shapes, lines radiate from a center. "
+                      "Applies to Zig Zag, Cross Zag, Rectilinear, Aligned Rectilinear, and Locked Zag skin.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def           = this->add("conformal_stagger", coEnum);
+    def->label    = L("Layer stagger");
+    def->category = L("Strength");
+    def->tooltip  = L("How neighboring layers are offset. Off stacks the same layout. "
+                      "Alternate keeps the same line directions but connects each line to the neighboring one on the opposite side, which improves interlayer bonding.");
+    def->enum_keys_map = &ConfigOptionEnum<ConformalStagger>::get_enum_values();
+    def->enum_values.push_back("none");
+    def->enum_values.push_back("alternate");
+    def->enum_labels.push_back(L("Off"));
+    def->enum_labels.push_back(L("Alternate"));
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<ConformalStagger>(ConformalStagger::None));
+
+    def           = this->add("conformal_link_keep_layers", coInt);
+    def->label    = L("Forward layers");
+    def->full_label = L("Conformal forward layers");
+    def->category = L("Strength");
+    def->tooltip  = L("Number of consecutive layers that keep the forward zigzag. "
+                      "Together with Reverse layers this repeats: N forward, then M reversed. 0 means reverse from the first layer.");
+    def->sidetext = L("layers");
+    def->min      = 0;
+    def->max      = 1000;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(1));
+
+    def           = this->add("conformal_link_flip_layers", coInt);
+    def->label    = L("Reverse layers");
+    def->full_label = L("Conformal reverse layers");
+    def->category = L("Strength");
+    def->tooltip  = L("Number of consecutive layers that reverse the zigzag (start from the opposite rim). "
+                      "0 disables reversing. Forward 1 and Reverse 1 reverses every other layer.");
+    def->sidetext = L("layers");
+    def->min      = 0;
+    def->max      = 1000;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(0));
+
+    def           = this->add("conformal_pole", coEnum);
+    def->label    = L("Radial center");
+    def->category = L("Strength");
+    def->tooltip  = L("Where the radial center comes from. Each layer picks a center on that slice. "
+                      "Axis fits one 3D line through those centers. Smooth curve fits a curve so the center does not jump between layers.");
+    def->enum_keys_map = &ConfigOptionEnum<ConformalPole>::get_enum_values();
+    def->enum_values.push_back("layer");
+    def->enum_values.push_back("axis");
+    def->enum_values.push_back("bezier");
+    def->enum_labels.push_back(L("Each layer"));
+    def->enum_labels.push_back(L("Axis"));
+    def->enum_labels.push_back(L("Smooth curve"));
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<ConformalPole>(ConformalPole::Layer));
+
+    def           = this->add("conformal_ray_count", coInt);
+    def->label    = L("Radial line count");
+    def->category = L("Strength");
+    def->tooltip  = L("How many radial lines around the center. 0 uses the count from sparse infill density. "
+                      "A positive value is the radial line count, rounded up to an even number of at least 4.");
+    def->min      = 0;
+    def->max      = 1000;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(0));
+
+    def           = this->add("conformal_hub_radius", coFloat);
+    def->label    = L("Center region radius");
+    def->category = L("Strength");
+    def->tooltip  = L("Radius of the center region that uses ordinary rectilinear infill; outside this circle the infill stays radial. "
+                      "0 chooses the radius automatically. A positive value is in millimeters.");
+    def->sidetext = L("mm");
+    def->min      = 0;
+    def->max      = 200;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
 
     def           = this->add("symmetric_infill_y_axis", coBool);
     def->label    = L("Symmetric infill y axis");
@@ -4026,6 +5089,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Line width of internal sparse infill");
     def->sidetext = L("mm");
     def->min = 0;
+    def->max_literal = 10;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.4));
 
@@ -4097,7 +5161,7 @@ void PrintConfigDef::init_fff_params()
 
     def           = this->add("interlocking_beam", coBool);
     def->label    = L("Use beam interlocking");
-    def->tooltip  = L("Generate interlocking beam structure at the locations where different filaments touch. This improves the adhesion between filaments, especially models printed in different materials.");
+    def->tooltip  = L("Generate interlocking beam structure at the locations where different filaments touch, only between two parts that both enable this option. This improves the adhesion between filaments, especially models printed in different materials.");
     def->category = L("Advanced");
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
@@ -4279,6 +5343,13 @@ void PrintConfigDef::init_fff_params()
     def->mode = comDevelop;
     def->nullable = true;
     def->set_default_value(new ConfigOptionIntsNullable{ 1 });
+
+    def = this->add("ams_nozzle_idx", coInts);
+    def->mode = comDevelop;
+    def->set_default_value(new ConfigOptionInts{ 0 });
+
+    def = this->add("handle_hotend_as_extruder", coBool);
+    def->set_default_value(new ConfigOptionBool{false});
 
     def = this->add("support_fast_purge_mode", coBool);
     def->label = L("Support fast purge mode");
@@ -4518,6 +5589,16 @@ void PrintConfigDef::init_fff_params()
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionInts { 0 });
 
+    def = this->add("optional_cooling_fan_speed", coInts);
+    def->label = L("Fan speed");
+    def->tooltip = L("Speed of the optional auxiliary part cooling fan. It will run at this speed during printing except the first several layers "
+                     "which are defined by no cooling layers");
+    def->sidetext = "%";
+    def->min = 0;
+    def->max = 100;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionInts { 0 });
+
     def = this->add("min_layer_height", coFloats);
     def->label = L("Min");
     def->tooltip = L("The lowest printable layer height for extruder. Used to limit "
@@ -4660,6 +5741,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Line width of inner wall");
     def->sidetext = L("mm");
     def->min = 0;
+    def->max_literal = 10;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.4));
 
@@ -4696,6 +5778,39 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
+    def = this->add("periodic_modifier", coBool);
+    def->label = L("Periodic modifier");
+    def->category = L("Others");
+    def->tooltip = L("Apply this modifier on a repeating layer cycle. On skipped layers it is ignored, as if this modifier were not there.");
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("periodic_modifier_skip_layers", coInt);
+    def->label = L("Skip for");
+    def->full_label = L("Periodic modifier skip layers");
+    def->category = L("Others");
+    def->tooltip = L("Number of consecutive layers on which this modifier is not applied. 0 means the modifier is applied on every layer.");
+    def->sidetext = L("layers");
+    def->min = 0;
+    def->max = 1000;
+    def->set_default_value(new ConfigOptionInt(1));
+
+    def = this->add("periodic_modifier_apply_layers", coInt);
+    def->label = L("Apply for");
+    def->full_label = L("Periodic modifier apply layers");
+    def->category = L("Others");
+    def->tooltip = L("Number of consecutive layers in each cycle on which this modifier is fully applied. The cycle starts at layer 0: first Apply for, then Skip for.");
+    def->sidetext = L("layers");
+    def->min = 1;
+    def->max = 1000;
+    def->set_default_value(new ConfigOptionInt(1));
+
+    def = this->add("modifier_ignore_infill", coBool);
+    def->label = L("Ignore infill settings");
+    def->full_label = L("Modifier ignore infill settings");
+    def->category = L("Others");
+    def->tooltip = L("Do not apply this modifier's infill settings (pattern, density, conformal infill, and related options). Walls and other overrides still apply. Infill is taken from the parent region.");
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("post_process", coStrings);
     def->label = L("Post-processing Scripts");
     def->tooltip = L("If you want to process the output G-code through custom scripts, "
@@ -4729,10 +5844,20 @@ void PrintConfigDef::init_fff_params()
     //BBS: open this option to command line
     //def->cli = ConfigOptionDef::nocli;
 
+    // Stamped on user/project process presets when they are saved; not shown on any settings page.
+    def = this->add("process_nozzle_diameter_mode", coString);
+    def->set_default_value(new ConfigOptionString(""));
+    def->cli = ConfigOptionDef::nocli;
+
     def = this->add("printer_settings_id", coString);
     def->set_default_value(new ConfigOptionString(""));
     //BBS: open this option to command line
     //def->cli = ConfigOptionDef::nocli;
+
+    // Stamped on user/project printer presets when they are saved; not shown on any settings page.
+    def = this->add("printer_nozzle_diameter_mode", coString);
+    def->set_default_value(new ConfigOptionString(""));
+    def->cli = ConfigOptionDef::nocli;
 
     def = this->add("raft_contact_distance", coFloat);
     def->label = L("Raft contact Z distance");
@@ -4922,7 +6047,7 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("extruder_type", coEnums);
     def->label = L("Type");
-    def->tooltip = ("This setting is only used for initial value of manual calibration of pressure advance. Bowden extruder usually has larger pa value. This setting doesn't influence normal slicing");
+    def->tooltip = L("Extruder type used for manual pressure advance calibration and filament-profile pressure advance commands on Bambu printers. Bowden extruders usually require a larger pressure advance value.");
     def->enum_keys_map = &ConfigOptionEnum<ExtruderType>::get_enum_values();
     def->enum_values.push_back("Direct Drive");
     def->enum_values.push_back("Bowden");
@@ -4940,28 +6065,35 @@ void PrintConfigDef::init_fff_params()
     def->enum_values.push_back(L("High Flow"));
     def->enum_values.push_back(L("Hybrid"));
     def->enum_values.push_back(L("TPU High Flow"));
+    def->enum_values.push_back(L("TPU285"));
     def->enum_values.push_back(L("E3D High Flow"));
     def->enum_labels.push_back(L("Standard"));
     def->enum_labels.push_back(L("High Flow"));
     def->enum_labels.push_back(L("Hybrid"));
     def->enum_labels.push_back(L("TPU High Flow"));
+    def->enum_labels.push_back(L("TPU285"));
     def->enum_labels.push_back(L("E3D High Flow"));
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionEnumsGeneric{ NozzleVolumeType::nvtStandard });
 
+    // Length is not tied to the extruder count, so this key stays out of the extruder-sized option lists:
+    // one value for every nozzle, one per extruder, or one per physical nozzle slot with the extruders laid
+    // out back to back. Read it only through get_default_nozzle_volume_type / get_extruder_default_nozzle_volume_type.
     def = this->add("default_nozzle_volume_type", coEnums);
     def->label = L("Default Nozzle Volume Type");
-    def->tooltip = ("Default Nozzle volume type for extruders in this printer");
+    def->tooltip = ("Default nozzle volume type for the nozzles in this printer");
     def->enum_keys_map = &ConfigOptionEnum<NozzleVolumeType>::get_enum_values();
     def->enum_values.push_back(L("Standard"));
     def->enum_values.push_back(L("High Flow"));
     def->enum_values.push_back(L("Hybrid"));
     def->enum_values.push_back(L("TPU High Flow"));
+    def->enum_values.push_back(L("TPU285"));
     def->enum_values.push_back(L("E3D High Flow"));
     def->enum_labels.push_back(L("Standard"));
     def->enum_labels.push_back(L("High Flow"));
     def->enum_labels.push_back(L("Hybrid"));
     def->enum_labels.push_back(L("TPU High Flow"));
+    def->enum_labels.push_back(L("TPU285"));
     def->enum_labels.push_back(L("E3D High Flow"));
     def->mode = comDevelop;
     def->set_default_value(new ConfigOptionEnumsGeneric{ NozzleVolumeType::nvtStandard });
@@ -5019,13 +6151,30 @@ void PrintConfigDef::init_fff_params()
     def->enum_values.push_back(L("Standard"));
     def->enum_values.push_back(L("High Flow"));
     def->enum_values.push_back(L("TPU High Flow"));
+    def->enum_values.push_back(L("TPU285"));
     def->enum_values.push_back(L("E3D High Flow"));
     def->enum_labels.push_back(L("Standard"));
     def->enum_labels.push_back(L("High Flow"));
     def->enum_labels.push_back(L("TPU High Flow"));
+    def->enum_labels.push_back(L("TPU285"));
     def->enum_labels.push_back(L("E3D High Flow"));
     def->mode = comDevelop;
     def->set_default_value(new ConfigOptionEnumsGeneric{ NozzleVolumeType::nvtStandard });
+
+    def = this->add("extruder_nozzle_diameter", coFloats);
+    def->label = "extruder nozzle diameter";
+    def->tooltip = "Per-slot nozzle diameter, flat list in physical nozzle order. Lets one extruder mix "
+                   "nozzles of different diameters; falls back to nozzle_diameter when not provided.";
+    def->mode = comDevelop;
+    def->set_default_value(new ConfigOptionFloats{ 0.4 });
+
+    def = this->add("extruder_nozzle_slot", coInts);
+    def->label = "extruder nozzle slot";
+    def->tooltip = "Physical slot index for each installed nozzle (flat list, same order as "
+                   "extruder_nozzle_volume_type). Makes group_id equal the physical slot even when some "
+                   "slots are empty; falls back to dense ordering when not provided.";
+    def->mode = comDevelop;
+    def->set_default_value(new ConfigOptionInts{});
 
     def = this->add("printer_extruder_id", coInts);
     def->label = "Printer extruder id";
@@ -5073,6 +6222,45 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = "Filament self index";
     def->set_default_value(new ConfigOptionInts { 1 });
     def->cli = ConfigOptionDef::nocli;
+
+    // Project only: per variable-length filament option, the number of values each filament owns.
+    def = this->add("filament_dev_value_count", coStrings);
+    def->label = "Filament device value count";
+    def->tooltip = "Filament device value count";
+    def->set_default_value(new ConfigOptionStrings {});
+    def->cli = ConfigOptionDef::nocli;
+
+    def = this->add("filament_diameter_map", coStrings);
+    def->label = "Filament selected nozzle diameters";
+    def->tooltip = "Per-filament explicitly selected nozzle diameter. Empty means not selected.";
+    def->set_default_value(new ConfigOptionStrings {});
+
+    def = this->add("multi_nozzle_diameter_mode", coBool);
+    def->label = "Multi nozzle diameter mode";
+    def->tooltip = "Let one plate print with several nozzle diameters. When disabled, the machine is treated "
+                   "as offering a single nozzle diameter and slicing keeps the single-diameter behavior.";
+    def->set_default_value(new ConfigOptionBool { false });
+
+    // Project-only, like multi_nozzle_diameter_mode: kept out of the static PrintConfig layout.
+    def = this->add("project_support_top_z_distance", coFloat);
+    def->label = L("Top Z distance");
+    def->category = L("Support");
+    def->tooltip = L("The z gap between the top support interface and object. -1 means auto: the gap follows "
+                     "the support nozzle, and is 0 for a support material combination.");
+    def->sidetext = L("mm");
+    def->min = -1;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(-1));
+
+    def = this->add("project_support_bottom_z_distance", coFloat);
+    def->label = L("Bottom Z distance");
+    def->category = L("Support");
+    def->tooltip = L("The z gap between the bottom support interface and object. -1 means auto: the gap follows "
+                     "the support nozzle, and is 0 for a support material combination.");
+    def->sidetext = L("mm");
+    def->min = -1;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(-1));
 
     def = this->add("filament_retract_length_nc", coFloats);
     def->label = L("length when change hotend");
@@ -5145,6 +6333,19 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Ensure seam placement away from overhangs for alignment and backing modes.");
     def->mode    = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
+
+    def           = this->add("seam_embedded_headroom", coFloat);
+    def->label    = L("Embedded seam headroom");
+    def->category = L("Quality");
+    def->tooltip  = L("When a seam can be hidden inside the print (e.g. at the joint of two materials), prefer the seam position that "
+                      "leaves at least this much hidden wall in the printing direction before the wall becomes visible. "
+                      "This hides extrusion defects caused by unstable nozzle pressure after a filament change. Set to 0 to disable.");
+    def->sidetext = L("mm");
+    def->min      = 0;
+    def->max      = 100;
+    def->mode     = comAdvanced;
+    // Disabled unless the process profile enables it, so that projects saved without this option keep their seams.
+    def->set_default_value(new ConfigOptionFloat(0.));
 
     def = this->add("seam_gap", coPercent);
     def->label = L("Seam gap");
@@ -5347,6 +6548,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Line width of internal solid infill");
     def->sidetext = L("mm");
     def->min = 0;
+    def->max_literal = 10;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.4));
 
@@ -5622,6 +6824,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Line width of support");
     def->sidetext = L("mm");
     def->min = 0;
+    def->max_literal = 10;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.4));
 
@@ -5940,6 +7143,19 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(5.));
 
+    def           = this->add("tree_support_tip_diameter", coFloat);
+    def->label    = L("Tip diameter");
+    def->category = L("Support");
+    def->tooltip  = L("Diameter a support branch starts with where it touches the overhang. A thicker tip is "
+                       "stronger and sticks to the overhang better, but leaves heavier marks on the surface and "
+                       "is harder to remove. Values below the support extrusion width or above the branch "
+                       "diameter are clamped. Applies to every tree support style.");
+    def->sidetext = L("mm");
+    def->min      = 0.1;
+    def->max      = 10;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.8));
+
     def = this->add("tree_support_wall_count", coInt);
     def->label = L("Support wall loops");
     def->category = L("Support");
@@ -5967,7 +7183,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Nozzle temperature for layers after the initial one");
     def->sidetext = "°C";
     def->full_label = L("Nozzle temperature");
-    def->min = 0;
+    def->min = min_print_temp;
     def->max = max_temp;
     def->nullable = true;
     def->set_default_value(new ConfigOptionIntsNullable { 200 });
@@ -5978,6 +7194,8 @@ void PrintConfigDef::init_fff_params()
     def->sidetext = "°C";
     def->min = 0;
     def->max = max_temp;
+    // Comes from the filament preset; the print temperature warnings are judged against it
+    def->readonly = true;
     def->set_default_value(new ConfigOptionInts { 190 });
 
     def = this->add("nozzle_temperature_range_high", coInts);
@@ -5986,6 +7204,7 @@ void PrintConfigDef::init_fff_params()
     def->sidetext = "°C";
     def->min = 0;
     def->max = max_temp;
+    def->readonly = true;
     def->set_default_value(new ConfigOptionInts { 240 });
 
     def = this->add("head_wrap_detect_zone", coPoints);
@@ -6021,6 +7240,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip = L("Line width for top surfaces");
     def->sidetext = L("mm");
     def->min = 0;
+    def->max_literal = 10;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.4));
 
@@ -6068,6 +7288,14 @@ void PrintConfigDef::init_fff_params()
     def->tooltip  = L("This is the number of layers of bottom paint penetration.");
     def->min      = 1;
     def->set_default_value(new ConfigOptionInt(3));
+
+    def           = this->add("cross_part_color_penetration", coBool);
+    def->label    = L("Cross-part color penetration");
+    def->category = L("Strength");
+    def->tooltip  = L("Allow top and bottom surface color penetration from a part to cross into adjacent parts. "
+                      "When disabled, color penetration is kept inside the part itself.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
 
     def           = this->add("infill_instead_top_bottom_surfaces", coBool);
     def->label    = L("Use infill instead of top and bottom surfaces");
@@ -6306,6 +7534,7 @@ void PrintConfigDef::init_fff_params()
     //def->tooltip = L("Wipe tower rotation angle with respect to x-axis.");
     //def->sidetext = L("°");
     def->mode = comDevelop;
+    def->cli = ConfigOptionDef::nocli;
     def->set_default_value(new ConfigOptionFloat(0.));
 
     def           = this->add("prime_tower_max_speed", coFloat);
@@ -6315,6 +7544,76 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comAdvanced;
     def->min      = 10;
     def->set_default_value(new ConfigOptionFloat(90.));
+
+    // Each variant takes over the label, unit, mode, range and default of opt_key.
+    def           = this->add("prime_tower_feedrate_factor", coFloat);
+    def->label    = L("Prime tower feedrate factor");
+    def->tooltip  = L("Feedrate scaling factor for prime/wipe tower extrusion when hotends are handled as extruders. "
+                      "It does not affect all tower travel moves. 1.0 means no change; values below 1.0 slow down, above 1.0 speed up.");
+    def->mode     = comAdvanced;
+    def->min      = 0.01;
+    def->set_default_value(new ConfigOptionFloat(1.));
+
+    def           = this->add("prime_tower_tail_speed_factor", coPercent);
+    def->label    = L("Tail speed factor");
+    def->tooltip  = L("Scale the printing speed of the last section printed each time before the toolhead leaves the prime tower (the length is set by the tail slowdown volume) relative to the tower printing speed. That trailing section may be the outer wall, a tool-change wipe or infill, whichever comes last. Lower values slow it down to soften the flow change when moving back to the model. Does not affect the first layer.");
+    def->sidetext = L("%");
+    def->mode     = comAdvanced;
+    def->min      = 10;
+    def->max      = 100;
+    def->set_default_value(new ConfigOptionPercent(100));
+
+    def           = this->add("prime_tower_tail_slowdown_volume", coFloat);
+    def->label    = L("Tail slowdown volume");
+    def->tooltip  = L("Only the final part printed each time before the toolhead leaves the prime tower, measured as this extruded volume, is slowed down by the tail speed factor; the rest keeps the normal tower speed. That trailing part may be the outer wall, a tool-change wipe or infill. Set to 0 to slow down the whole tower path of each visit. Does not affect the first layer.");
+    def->sidetext = L("mm³");
+    def->mode     = comAdvanced;
+    def->min      = 0;
+    def->set_default_value(new ConfigOptionFloat(10));
+
+    def           = this->add("prime_tower_acceleration", coFloat);
+    def->label    = L("Acceleration");
+    def->tooltip  = L("The acceleration used for prime tower extrusions. Does not affect the first layer. 0 means using the global default acceleration.");
+    def->sidetext = L("mm/s²");
+    def->mode     = comDevelop;
+    def->min      = 0;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
+    def           = this->add("prime_tower_line_width", coFloat);
+    def->label    = L("Line width");
+    def->tooltip  = L("Line width for prime tower normal wiping paths. 0 means auto-calculated from nozzle diameter.");
+    def->sidetext = L("mm");
+    def->mode     = comDevelop;
+    def->min      = 0;
+    def->max      = 5;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
+    def           = this->add("prime_tower_ramming_line_width", coFloat);
+    def->label    = L("Ramming line width");
+    def->tooltip  = L("Line width for prime tower nozzle-change (ramming) paths. 0 means using the default mapping table.");
+    def->sidetext = L("mm");
+    def->mode     = comDevelop;
+    def->min      = 0;
+    def->max      = 5;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
+    def           = this->add("prime_tower_wipe_speed", coFloat);
+    def->label    = L("Wipe speed");
+    def->tooltip  = L("The speed of wipe movement before printing on the prime tower during tool change. 0 means using prime tower max speed.");
+    def->sidetext = L("mm/s");
+    def->mode     = comDevelop;
+    def->min      = 0;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
+    def           = this->add("prime_tower_wipe_distance", coFloat);
+    def->label    = L("Wipe distance");
+    def->tooltip  = L("The wipe path distance during tool change. 0 means using the filament-level wipe distance.");
+    def->sidetext = L("mm");
+    def->mode     = comDevelop;
+    def->min      = 0;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
+
 
     def           = this->add("prime_tower_lift_speed", coFloat);
     def->set_default_value(new ConfigOptionFloat(90.));
@@ -6357,9 +7656,117 @@ void PrintConfigDef::init_fff_params()
     def->mode    = comAdvanced;
     def->set_default_value(new ConfigOptionBool(true));
 
-    def      = this->add("prime_tower_flat_ironing", coBool);
-    def->mode = comAdvanced;
+    def          = this->add("prime_tower_flat_ironing", coBool);
+    def->label   = L("Flat ironing");
+    def->tooltip = L("Enable flat ironing for prime tower to smooth the top surface after wiping");
+    def->mode    = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
+
+    def          = this->add("prime_tower_line_ironing", coBool);
+    def->label   = L("Line ironing");
+    def->tooltip = L("Enable line ironing for prime tower wipe paths");
+    def->mode    = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def           = this->add("prime_tower_ironing_speed", coFloat);
+    def->label    = L("Ironing speed");
+    def->tooltip  = L("Speed of prime tower ironing movements");
+    def->sidetext = L("mm/s");
+    def->mode     = comAdvanced;
+    def->min      = 1;
+    def->max      = 100;
+    def->set_default_value(new ConfigOptionFloat(10.));
+
+    def          = this->add("prime_tower_side_scrape", coBool);
+    def->label   = L("Side scrape after tool change");
+    def->tooltip = L("After a tool change and before the wipe line, move the nozzle to the prime tower side wall and "
+                     "do a diagonal lift scrape (travel only, no extrusion). This scrapes the oozed filament stub onto "
+                     "the side wall instead of letting it pile up on the prime tower top surface.");
+    def->mode    = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def                = this->add("prime_tower_side_scrape_face", coEnum);
+    def->label         = L("Side scrape walls");
+    def->tooltip       = L("Which pair of opposite prime tower walls the diagonal scrape runs on. "
+                           "Note that enabling the side scrape always disables depth shrinkage of the prime "
+                           "tower (the outer wall stays at the full depth on every layer), regardless of this "
+                           "setting, so that the scrape can descend safely outside the walls.");
+    def->enum_keys_map = &ConfigOptionEnum<SideScrapeFace>::get_enum_values();
+    def->enum_values.emplace_back("left_right");
+    def->enum_values.emplace_back("front_back");
+    def->enum_labels.emplace_back(L("Left and right"));
+    def->enum_labels.emplace_back(L("Front and back"));
+    def->mode          = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<SideScrapeFace>(sssfFrontBack));
+
+    def           = this->add("prime_tower_side_scrape_length", coFloat);
+    def->label    = L("Side scrape length");
+    def->tooltip  = L("Horizontal distance the nozzle travels inward from the prime tower side wall during the diagonal scrape.");
+    def->sidetext = L("mm");
+    def->mode     = comAdvanced;
+    def->min      = 0.1;
+    def->max      = 20;
+    def->set_default_value(new ConfigOptionFloat(2.));
+
+    def           = this->add("prime_tower_side_scrape_height", coFloat);
+    def->label    = L("Side scrape lift height");
+    def->tooltip  = L("How far the nozzle descends below the current wipe-tower top before the "
+                      "diagonal scrape. The actual descent is clamped so the nozzle stays above the "
+                      "wipe tower's brim and first layer (avoids hitting the brim or the bed when the "
+                      "tower is still short). Layers with no room left for a descent get no scrape.");
+    def->sidetext = L("mm");
+    def->mode     = comAdvanced;
+    def->min      = 0.1;
+    def->max      = 10;
+    def->set_default_value(new ConfigOptionFloat(1.5));
+
+    def           = this->add("prime_tower_side_scrape_speed", coFloat);
+    def->label    = L("Side scrape speed");
+    def->tooltip  = L("Movement speed of the diagonal side scrape.");
+    def->sidetext = L("mm/s");
+    def->mode     = comAdvanced;
+    def->min      = 1;
+    def->max      = 2000;
+    def->set_default_value(new ConfigOptionFloat(1400.));
+
+    def           = this->add("prime_tower_side_scrape_wall_gap", coFloat);
+    def->label    = L("Side scrape wall gap");
+    def->tooltip  = L("Distance kept between the diagonal side scrape line and the prime tower outer wall. "
+                      "A positive value keeps the scrape outside the wall; the outer wall position is taken as "
+                      "the outermost of the current and previous layer walls at the scrape location so the "
+                      "scrape never cuts into the tower.");
+    def->sidetext = L("mm");
+    def->mode     = comAdvanced;
+    def->min      = -2;
+    def->max      = 10;
+    def->set_default_value(new ConfigOptionFloat(0.2));
+
+    def           = this->add("prime_tower_side_scrape_point_spacing", coFloat);
+    def->label    = L("Side scrape point spacing");
+    def->tooltip  = L("Target distance between consecutive side scrape start points along one side wall. "
+                      "Scrape starts are spread over both side walls so the ooze stubs do not pile up at a "
+                      "single spot. The number of points is derived from this spacing and the length of the "
+                      "straight part of the side wall, so the effective spacing can be smaller than requested "
+                      "when the straight part is short.");
+    def->sidetext = L("mm");
+    def->mode     = comAdvanced;
+    def->min      = 0.5;
+    def->max      = 50;
+    def->set_default_value(new ConfigOptionFloat(1.));
+
+    def           = this->add("prime_tower_side_scrape_along_length", coFloat);
+    def->label    = L("Side scrape along-wall length");
+    def->tooltip  = L("Upper bound for the empty travel along the side wall performed right after the diagonal "
+                      "scrape, before the nozzle moves to the wipe line start. It smears the ooze stub further "
+                      "along the wall. The travel never leaves the straight part of the side wall, so the actual "
+                      "length is only the room left between the scrape start and the end of that straight part. "
+                      "On a rib prime tower the straight part can be just a few millimetres, in which case the "
+                      "travel is much shorter than the value set here.");
+    def->sidetext = L("mm");
+    def->mode     = comAdvanced;
+    def->min      = 0;
+    def->max      = 50;
+    def->set_default_value(new ConfigOptionFloat(2.));
 
     def          = this->add("prime_tower_rib_wall", coBool);
     def->label   = L("Rib wall");
@@ -6565,16 +7972,31 @@ void PrintConfigDef::init_fff_params()
         if (opt_key =="filament_retraction_length"||
             opt_key=="filament_z_hop" ||
             opt_key== "filament_long_retractions_when_cut" ||
-            opt_key=="filament_retraction_distances_when_cut")
+            opt_key=="filament_retraction_distances_when_cut" ||
+            opt_key=="filament_retract_length_toolchange" ||
+            opt_key=="filament_retract_restart_extra_toolchange")
             def->mode       = comSimple;
         else
             def->mode       = comAdvanced;
+        if (opt_key == "filament_retract_length_toolchange") {
+            def->label = L("Filament switch retraction length");
+            def->full_label = L("Filament switch retraction length");
+        }
+        if (opt_key == "filament_retract_restart_extra_toolchange") {
+            def->label = L("Filament switch extra length on restart");
+            def->full_label = L("Filament switch extra length on restart");
+        }
         switch (def->type) {
         case coFloats: def->set_default_value(new ConfigOptionFloatsNullable(static_cast<const ConfigOptionFloatsNullable*>(it_opt->second.default_value.get())->values)); break;
         case coPercents: def->set_default_value(new ConfigOptionPercentsNullable(static_cast<const ConfigOptionPercentsNullable*>(it_opt->second.default_value.get())->values)); break;
         case coBools: def->set_default_value(new ConfigOptionBoolsNullable(static_cast<const ConfigOptionBools*>(it_opt->second.default_value.get())->values)); break;
         case coEnums: def->set_default_value(new ConfigOptionEnumsGenericNullable(static_cast<const ConfigOptionEnumsGenericNullable*>(it_opt->second.default_value.get())->values)); break;
         default: assert(false);
+        }
+        if (opt_key == "filament_retract_length_toolchange" || opt_key == "filament_retract_restart_extra_toolchange") {
+            // Unchecked (N/A) is the default. A copied printer value would look checked
+            // and override every filament that does not explicitly store nil.
+            def->set_default_value(new ConfigOptionFloatsNullable{ ConfigOptionFloatsNullable::nil_value() });
         }
     }
 
@@ -6627,7 +8049,7 @@ void PrintConfigDef::init_extruder_option_keys()
 {
     // ConfigOptionFloats, ConfigOptionPercents, ConfigOptionBools, ConfigOptionStrings
     m_extruder_option_keys = {
-        "extruder_type", "nozzle_diameter", "default_nozzle_volume_type", "min_layer_height", "max_layer_height", "extruder_offset",
+        "extruder_type", "nozzle_diameter", "min_layer_height", "max_layer_height", "extruder_offset",
         "retraction_length", "z_hop", "z_hop_types", "retraction_speed", "retract_lift_above", "retract_lift_below","deretraction_speed",
         "retract_before_wipe", "retract_restart_extra", "retraction_minimum_travel", "wipe", "wipe_distance",
         "retract_when_changing_layer", "retract_length_toolchange", "retract_restart_extra_toolchange", "extruder_colour",
@@ -7314,6 +8736,28 @@ void PrintConfigDef::init_sla_params()
     def->set_default_value(new ConfigOptionEnum<SLAMaterialSpeed>(slamsFast));
 }
 
+std::vector<AuxFanSlot> collect_aux_fan_slots(const ConfigBase &config)
+{
+    // No auxiliary fan on this machine: neither the standard (P2) nor the optional (P10) slot exists
+    const ConfigOptionBool *auxiliary_fan = config.option<ConfigOptionBool>("auxiliary_fan");
+    if (auxiliary_fan == nullptr || !auxiliary_fan->value)
+        return {};
+
+    // With auxiliary_fan enabled, the standard fan (P2) always exists; P10 is added only when
+    // the machine has an independent or synced optional fan
+    std::vector<AuxFanSlot> slots{ AuxFanSlot{ false, AUX_FAN_STANDARD_GCODE_INDEX, true } };
+
+    const ConfigOptionBool *independent = config.option<ConfigOptionBool>("aux_fan_independent_control");
+    const ConfigOptionBool *synced = config.option<ConfigOptionBool>("sync_auxiliary_fan_to_second_fan");
+    const bool has_independent = independent != nullptr && independent->value;
+    const bool has_synced = synced != nullptr && synced->value;
+
+    if(has_independent || has_synced)
+        slots.push_back(AuxFanSlot{ true, AUX_FAN_OPTIONAL_GCODE_INDEX, has_independent });
+
+    return slots;
+}
+
 void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &value)
 {
     //BBS: handle legacy options
@@ -7480,10 +8924,19 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
         "remove_freq_sweep", "remove_bed_leveling", "remove_extrusion_calibration",
         "support_transition_line_width", "support_transition_speed", "bed_temperature", "bed_temperature_initial_layer",
         "can_switch_nozzle_type", "can_add_auxiliary_fan", "extra_flush_volume", "spaghetti_detector", "adaptive_layer_height",
+        "prime_tower_feedrate_factor_nozzle_0_2", "prime_tower_feedrate_factor_nozzle_0_4",
+        "prime_tower_feedrate_factor_nozzle_0_6", "prime_tower_feedrate_factor_nozzle_0_8",
+        "prime_tower_line_width_nozzle_0_2", "prime_tower_line_width_nozzle_0_4",
+        "prime_tower_line_width_nozzle_0_6", "prime_tower_line_width_nozzle_0_8",
+        "prime_tower_ramming_line_width_nozzle_0_2", "prime_tower_ramming_line_width_nozzle_0_4",
+        "prime_tower_ramming_line_width_nozzle_0_6", "prime_tower_ramming_line_width_nozzle_0_8",
         "z_hop_type","nozzle_hrc","chamber_temperature","only_one_wall_top","bed_temperature_difference","long_retraction_when_cut",
         "retraction_distance_when_cut",
         "prime_volume",
-        "apply_top_surface_compensation"
+        "apply_top_surface_compensation",
+        "nozzle_type",
+        // The printer variant alone selects the nozzles that print.
+        "extruder_enabled"
     };
 
     if (ignore.find(opt_key) != ignore.end()) {
@@ -7525,6 +8978,7 @@ std::set<std::string> print_options_with_variant = {
     "slowdown_end_speed", //coFloats
     "slowdown_end_acc", //coFloats
     "bridge_speed",
+    "internal_bridge_speed",
     "gap_infill_speed",
     "support_speed",
     "support_interface_speed",
@@ -7541,10 +8995,21 @@ std::set<std::string> print_options_with_variant = {
     "top_surface_acceleration",
     "print_extruder_id", //coInts
     "print_extruder_variant", //coStrings
-    "top_solid_infill_flow_ratio"
+    "top_solid_infill_flow_ratio",
+    "first_layer_flow_ratio",
+    "outer_wall_flow_ratio",
+    "inner_wall_flow_ratio",
+    "overhang_flow_ratio",
+    "sparse_infill_flow_ratio",
+    "internal_solid_infill_flow_ratio",
+    "gap_fill_flow_ratio",
+    "support_flow_ratio",
+    "support_interface_flow_ratio"
 };
 
 std::set<std::string> filament_options_with_variant = {
+    "enable_pressure_advance",
+    "pressure_advance",
     "filament_flow_ratio",
     "filament_max_volumetric_speed",
     "filament_ramming_volumetric_speed",
@@ -7557,6 +9022,8 @@ std::set<std::string> filament_options_with_variant = {
     "filament_extruder_variant",
     "filament_retraction_length",
     "filament_retract_length_nc",
+    "filament_retract_length_toolchange",
+    "filament_retract_restart_extra_toolchange",
     "filament_z_hop",
     "filament_z_hop_types",
     "filament_retract_restart_extra",
@@ -7596,7 +9063,6 @@ std::set<std::string> filament_options_with_variant = {
 std::set<std::string> printer_extruder_options = {
     "extruder_type",
     "nozzle_diameter",
-    "default_nozzle_volume_type",
     "extruder_printable_area",
     "extruder_printable_height",
     "min_layer_height",
@@ -7623,10 +9089,10 @@ std::set<std::string> printer_options_with_variant_1 = {
     "retract_restart_extra_toolchange",
     "long_retractions_when_cut",
     "retraction_distances_when_cut",
-    "nozzle_type",
     "printer_extruder_id",
     "printer_extruder_variant",
     "hotend_cooling_rate",
+    "hotend_cooling_rate_on_rack",
     "hotend_heating_rate",
     "nozzle_flush_dataset"
 };
@@ -7651,7 +9117,16 @@ std::set<std::string> printer_options_with_variant_2 = {
 };
 
 std::set<std::string> multi_variant_text_ctrl_options = {
-    "top_solid_infill_flow_ratio"
+    "top_solid_infill_flow_ratio",
+    "first_layer_flow_ratio",
+    "outer_wall_flow_ratio",
+    "inner_wall_flow_ratio",
+    "overhang_flow_ratio",
+    "sparse_infill_flow_ratio",
+    "internal_solid_infill_flow_ratio",
+    "gap_fill_flow_ratio",
+    "support_flow_ratio",
+    "support_interface_flow_ratio"
 };
 
 std::set<std::string> empty_options;
@@ -7801,6 +9276,14 @@ void DynamicPrintConfig::normalize_fdm_1()
     if (auto *opt_gcode_resolution = this->opt<ConfigOptionFloat>("resolution", false); opt_gcode_resolution)
         // Resolution will be above 1um.
         opt_gcode_resolution->value = std::max(opt_gcode_resolution->value, 0.001);
+
+    // BBS multi-diameter: a printer offering a single nozzle diameter has to slice exactly as it did before
+    // multi-diameter printing existed. Per-filament selections are the only input that could still make it
+    // look otherwise - a project saved on another machine, a hand-edited config - so they are dropped here,
+    // at the one entrance every slicing path shares, instead of being second-guessed by every consumer.
+    if (auto *selected = this->option<ConfigOptionStrings>("filament_diameter_map");
+        selected != nullptr && ! selected->values.empty() && ! has_multiple_configured_nozzle_diameters(*this))
+        std::fill(selected->values.begin(), selected->values.end(), std::string());
 
     return;
 }
@@ -7973,7 +9456,27 @@ std::map<std::string, std::string> DynamicPrintConfig::validate(bool under_cli)
         FullPrintConfig fpc;
         fpc.apply(*this, true);
         // Verify this print options through the FullPrintConfig.
-        return Slic3r::validate(fpc, under_cli);
+        std::map<std::string, std::string> error_message = Slic3r::validate(fpc, under_cli);
+
+        // multi_nozzle_diameter_mode is project-only and not part of FullPrintConfig, so check
+        // it on *this*. GUI keeps soft "broken mix" marking; CLI must hard-reject.
+        if (under_cli && multi_nozzle_diameter_mode_enabled(*this)) {
+            const auto *is_mixed = option<ConfigOptionBools>("filament_is_mixed");
+            const auto *comps    = option<ConfigOptionStrings>("filament_mixed_components");
+            const auto *dia_map  = option<ConfigOptionStrings>("filament_diameter_map");
+            if (is_mixed != nullptr && comps != nullptr && dia_map != nullptr) {
+                const auto mismatch = check_mixed_filament_diameter_consistency(
+                    is_mixed->values, comps->values, dia_map->values);
+                if (!mismatch.empty() && error_message.find("filament_mixed_components") == error_message.end()) {
+                    error_message.emplace(
+                        "filament_mixed_components",
+                        L("Mixed filament components must use the same nozzle diameter in multi-nozzle-diameter mode. "
+                          "Invalid slot: ") +
+                            std::to_string(mismatch.front() + 1));
+                }
+            }
+        }
+        return error_message;
     }
     default:
         //FIXME no validation on SLA data?
@@ -8147,21 +9650,21 @@ int DynamicPrintConfig::update_values_from_single_to_multi(DynamicPrintConfig& m
 {
     auto print_variant_opt = dynamic_cast<const ConfigOptionStrings*>(multi_config.option(variant_name));
     if (!print_variant_opt) {
-        BOOST_LOG_TRIVIAL(error) << boost::format("%1%:%2%, can not get %3% from config")%__FUNCTION__ %__LINE__ % variant_name;
+        BOOST_LOG_TRIVIAL(error) << boost::format("can not get %1% from config")% variant_name;
         return -1;
     }
     int variant_count = print_variant_opt->size();
 
     const ConfigDef  *config_def     = this->def();
     if (!config_def) {
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", Line %1%: can not find config define")%__LINE__;
+        BOOST_LOG_TRIVIAL(error) << boost::format("can not find config define");
         return -1;
     }
     for (auto& key: key_set)
     {
         const ConfigOptionDef *optdef  = config_def->get(key);
         if (!optdef) {
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: can not find opt define for %2%")%__LINE__%key;
+            BOOST_LOG_TRIVIAL(warning) << boost::format("can not find opt define for %1%")%key;
             continue;
         }
         switch (optdef->type) {
@@ -8233,7 +9736,7 @@ int DynamicPrintConfig::update_values_from_single_to_multi(DynamicPrintConfig& m
                 break;
             }
             default:
-                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: unsupported option type for %2%")%__LINE__%key;
+                BOOST_LOG_TRIVIAL(warning) << boost::format("unsupported option type for %1%")%key;
                 break;
         }
     }
@@ -8247,7 +9750,7 @@ int DynamicPrintConfig::update_values_from_single_to_multi(DynamicPrintConfig& m
 {
     const ConfigDef  *config_def     = this->def();
     if (!config_def) {
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", Line %1%: can not find config define")%__LINE__;
+        BOOST_LOG_TRIVIAL(error) << boost::format("Line %1%: can not find config define")%__LINE__;
         return -1;
     }
 
@@ -8259,7 +9762,7 @@ int DynamicPrintConfig::update_values_from_single_to_multi(DynamicPrintConfig& m
 
         const ConfigOptionDef *optdef  = config_def->get(key);
         if (!optdef) {
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: can not find opt define for %2%")%__LINE__%key;
+            BOOST_LOG_TRIVIAL(warning) << boost::format("Line %1%: can not find opt define for %2%")%__LINE__%key;
             continue;
         }
         switch (optdef->type) {
@@ -8292,7 +9795,7 @@ int DynamicPrintConfig::update_values_from_single_to_multi(DynamicPrintConfig& m
                 break;
             }
             default:
-                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: unsupported option type for %2%")%__LINE__%key;
+                BOOST_LOG_TRIVIAL(warning) << boost::format("Line %1%: unsupported option type for %2%")%__LINE__%key;
                 break;
         }
     }
@@ -8312,7 +9815,7 @@ int DynamicPrintConfig::update_values_from_multi_to_multi(DynamicPrintConfig& ne
     auto new_variant_opt = dynamic_cast<const ConfigOptionStrings*>(new_config.option(variant_name));
     auto new_print_id_opt = dynamic_cast<const ConfigOptionInts*>(new_config.option(id_name));
     if (!print_variant_opt || !new_variant_opt || !new_print_id_opt) {
-        BOOST_LOG_TRIVIAL(error) << boost::format("%1%:%2%, can not get variant %3%, id %4% from config")%__FUNCTION__ %__LINE__ % variant_name  % id_name;
+        BOOST_LOG_TRIVIAL(error) << boost::format("can not get variant %1%, id %2% from config")% variant_name  % id_name;
         return -1;
     }
     int variant_count = print_variant_opt->size(), new_variant_count = new_variant_opt->size();
@@ -8351,14 +9854,14 @@ int DynamicPrintConfig::update_values_from_multi_to_multi(DynamicPrintConfig& ne
 
     const ConfigDef* config_def = this->def();
     if (!config_def) {
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", Line %1%: can not find config define") % __LINE__;
+        BOOST_LOG_TRIVIAL(error) << boost::format("can not find config define");
         return -1;
     }
     for (auto& key : key_set)
     {
         const ConfigOptionDef* optdef = config_def->get(key);
         if (!optdef) {
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: can not find opt define for %2%") % __LINE__ % key;
+            BOOST_LOG_TRIVIAL(warning) << boost::format("can not find opt define for %1%")% key;
             continue;
         }
         switch (optdef->type) {
@@ -8391,22 +9894,21 @@ int DynamicPrintConfig::update_values_from_multi_to_multi(DynamicPrintConfig& ne
                 ConfigOptionFloats* opt = this->option<ConfigOptionFloats>(key, true);
 
                 std::vector<double> old_values = opt->values;
-                int old_count = old_values.size();
-                int new_count = src_opt->values.size();
-
-                assert(variant_count == old_count);
-                assert(new_variant_count == new_count);
+                int old_count = static_cast<int>(old_values.size());
+                // Legacy configs store a per-variant option as one scalar. Only slots that
+                // actually exist may be read; the new profile keeps the remaining variants.
                 opt->values = src_opt->values;
 
                 for (int i = 0; i < new_extruder_count; i++)
                 {
                     std::vector<int>& variant_indices = extruder_variant_indices[i];
                     int new_variant_index = new_variant_indices[i];
-                    if ((new_variant_index == -1) || variant_indices.empty())
+                    if (new_variant_index < 0 || new_variant_index >= static_cast<int>(opt->values.size()) || variant_indices.empty())
                         continue;
 
                     for(auto idx : variant_indices){
-                        assert(idx < old_count);
+                        if (idx < 0 || idx >= old_count)
+                            continue;
                         if (old_values[idx] < opt->values[new_variant_index])
                             opt->values[new_variant_index] = old_values[idx];
                     }
@@ -8421,22 +9923,19 @@ int DynamicPrintConfig::update_values_from_multi_to_multi(DynamicPrintConfig& ne
                 ConfigOptionFloatsOrPercents* opt = this->option<ConfigOptionFloatsOrPercents>(key, true);
 
                 std::vector<FloatOrPercent> old_values = opt->values;
-                int old_count = old_values.size();
-                int new_count = src_opt->values.size();
-
-                assert(variant_count == old_count);
-                assert(new_variant_count == new_count);
+                int old_count = static_cast<int>(old_values.size());
                 opt->values = src_opt->values;
 
                 for (int i = 0; i < new_extruder_count; i++)
                 {
                     std::vector<int>& variant_indices = extruder_variant_indices[i];
                     int new_variant_index = new_variant_indices[i];
-                    if ((new_variant_index == -1) || variant_indices.empty())
+                    if (new_variant_index < 0 || new_variant_index >= static_cast<int>(opt->values.size()) || variant_indices.empty())
                         continue;
 
                     for(auto idx : variant_indices){
-                        assert(idx < old_count);
+                        if (idx < 0 || idx >= old_count)
+                            continue;
                         if (old_values[idx] < opt->values[new_variant_index])
                             opt->values[new_variant_index] = old_values[idx];
                     }
@@ -8451,22 +9950,19 @@ int DynamicPrintConfig::update_values_from_multi_to_multi(DynamicPrintConfig& ne
                 ConfigOptionBools* opt = this->option<ConfigOptionBools>(key, true);
 
                 std::vector<unsigned char> old_values = opt->values;
-                int old_count = old_values.size();
-                int new_count = src_opt->values.size();
-
-                assert(variant_count == old_count);
-                assert(new_variant_count == new_count);
+                int old_count = static_cast<int>(old_values.size());
                 opt->values = src_opt->values;
 
                 for (int i = 0; i < new_extruder_count; i++)
                 {
                     std::vector<int>& variant_indices = extruder_variant_indices[i];
                     int new_variant_index = new_variant_indices[i];
-                    if ((new_variant_index == -1) || variant_indices.empty())
+                    if (new_variant_index < 0 || new_variant_index >= static_cast<int>(opt->values.size()) || variant_indices.empty())
                         continue;
 
                     for(auto idx : variant_indices){
-                        assert(idx < old_count);
+                        if (idx < 0 || idx >= old_count)
+                            continue;
                         if (old_values[idx]) //enabled
                             opt->values[new_variant_index] = old_values[idx];
                     }
@@ -8476,7 +9972,7 @@ int DynamicPrintConfig::update_values_from_multi_to_multi(DynamicPrintConfig& ne
             break;
         }
         default:
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: unsupported option type for %2%") % __LINE__ % key;
+            BOOST_LOG_TRIVIAL(warning) << boost::format("unsupported option type for %1%")% key;
             break;
         }
     }
@@ -8484,11 +9980,11 @@ int DynamicPrintConfig::update_values_from_multi_to_multi(DynamicPrintConfig& ne
     return 0;
 }
 
-int DynamicPrintConfig::update_values_from_multi_to_multi_2(const std::vector<std::string>& src_extruder_variants, const std::vector<std::string>& dst_extruder_variants, const DynamicPrintConfig& dst_config, const std::set<std::string>& key_sets)
+int DynamicPrintConfig::update_values_from_multi_to_multi_2(const std::vector<std::string>& src_extruder_variants, const std::vector<std::string>& dst_extruder_variants, const DynamicPrintConfig& dst_config, const std::set<std::string>& key_sets, const std::vector<int>& variant_index)
 {
     const ConfigDef  *config_def     = this->def();
     if (!config_def) {
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", Line %1%: can not find config define")%__LINE__;
+        BOOST_LOG_TRIVIAL(error) << boost::format("can not find config define");
         return -1;
     }
 
@@ -8500,11 +9996,19 @@ int DynamicPrintConfig::update_values_from_multi_to_multi_2(const std::vector<st
         return indices;
     };
 
+    //for each dst variant, the src variants to take the value from
     std::vector<std::vector<int>> same_variant_indices;
-    for(size_t dst_idx =0 ;dst_idx < dst_extruder_variants.size(); ++dst_idx){
-        auto& dst_variant = dst_extruder_variants[dst_idx];
-        auto indices =get_same_variant_indices(src_extruder_variants, dst_variant);
-        same_variant_indices.emplace_back(indices);
+    if (!variant_index.empty()) {
+        //only one src variant, so the min / first non-nil value below is just its value
+        for (int src_idx : variant_index)
+            same_variant_indices.push_back(src_idx >= 0 ? std::vector<int>{src_idx} : std::vector<int>());
+    }
+    else {
+        for(size_t dst_idx =0 ;dst_idx < dst_extruder_variants.size(); ++dst_idx){
+            auto& dst_variant = dst_extruder_variants[dst_idx];
+            auto indices =get_same_variant_indices(src_extruder_variants, dst_variant);
+            same_variant_indices.emplace_back(indices);
+        }
     }
 
     t_config_option_keys keys = this->keys();
@@ -8513,9 +10017,19 @@ int DynamicPrintConfig::update_values_from_multi_to_multi_2(const std::vector<st
             continue;
         const ConfigOptionDef* optdef = config_def->get(key);
         if(!optdef){
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: can not find opt define for %2%")%__LINE__%key;
+            BOOST_LOG_TRIVIAL(warning) << boost::format("can not find opt define for %1%")%key;
             continue;
         }
+        //the values are taken from dst_config first, so it must have a value for each dst variant
+        //otherwise remove the key so that the dst_config value is used, instead of keeping the values in the src variant layout
+        const ConfigOption* dst_opt = dst_config.option(key);
+        if (!dst_opt || dst_opt->type() != optdef->type || !dst_opt->is_vector()
+            || static_cast<const ConfigOptionVectorBase*>(dst_opt)->size() < same_variant_indices.size()) {
+            BOOST_LOG_TRIVIAL(error) << boost::format("can not map the variants of %1%, dst config has less than %2% values, remove it: %3%")%key %same_variant_indices.size() %this->option(key)->serialize();
+            this->erase(key);
+            continue;
+        }
+        std::string old_value = this->option(key)->serialize();
 
         switch (optdef->type){
             case coFloats:
@@ -8554,7 +10068,7 @@ int DynamicPrintConfig::update_values_from_multi_to_multi_2(const std::vector<st
                     bool has_value = false;
                     FloatOrPercent target_value(9999.f, true);
                     for(auto idx : indices){
-                        if(opt && !opt->is_nil(idx)){
+                        if(opt && idx < opt->values.size() && !opt->is_nil(idx)){
                             has_value = true;
                             target_value = src_values[idx].value < target_value.value ? src_values[idx] : target_value;
                         }
@@ -8578,7 +10092,7 @@ int DynamicPrintConfig::update_values_from_multi_to_multi_2(const std::vector<st
                     bool has_value = false;
                     bool target_value;
                     for(auto idx : indices){
-                        if(opt && !opt->is_nil(idx)){
+                        if(opt && idx < opt->values.size() && !opt->is_nil(idx)){
                             has_value = true;
                             target_value = src_values[idx];
                             break;
@@ -8593,14 +10107,55 @@ int DynamicPrintConfig::update_values_from_multi_to_multi_2(const std::vector<st
                 break;
             }
             default:
-                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: unsupported option type for %2%")%__LINE__%key;
-                break;
+                BOOST_LOG_TRIVIAL(warning) << boost::format("unsupported option type for %1%")%key;
+                continue;
         }
-
+        BOOST_LOG_TRIVIAL(debug) << boost::format("key %1%, %2% -> %3%")%key %old_value %this->option(key)->serialize();
     }
 
     return 0;
 
+}
+
+bool has_multiple_extruder_ids(const std::vector<int> &ids)
+{
+    return std::adjacent_find(ids.begin(), ids.end(), std::not_equal_to<int>()) != ids.end();
+}
+
+std::vector<int> compute_variant_index_by_name(const std::vector<std::string> &src_variants,
+                                               const std::vector<int>         &src_ids,
+                                               const std::vector<std::string> &dst_variants,
+                                               const std::vector<int>         &dst_ids,
+                                               bool                            match_id,
+                                               int                             preferred_src_id)
+{
+    std::vector<int> variant_index(dst_variants.size(), -1);
+    for (size_t i = 0; i < dst_variants.size(); i++) {
+        int dst_id = (i < dst_ids.size()) ? dst_ids[i] : 1;
+        for (size_t j = 0; j < src_variants.size(); j++) {
+            if (src_variants[j] != dst_variants[i])
+                continue;
+            int src_id = (j < src_ids.size()) ? src_ids[j] : 1;
+            if (match_id) {
+                // both are multi-extruder: only the variant with the same name on the same extruder
+                if (src_id == dst_id) {
+                    variant_index[i] = (int) j;
+                    break;
+                }
+            }
+            else {
+                // the ids are not compared, so a wrong id (e.g. 2 on a single extruder) still matches
+                // prefer the variant on extruder preferred_src_id, otherwise the first one with the name
+                if (variant_index[i] == -1)
+                    variant_index[i] = (int) j;
+                if (src_id == preferred_src_id) {
+                    variant_index[i] = (int) j;
+                    break;
+                }
+            }
+        }
+    }
+    return variant_index;
 }
 
 
@@ -8610,7 +10165,7 @@ int DynamicPrintConfig::update_values_from_multi_to_multi_2(const std::vector<st
 {
     const ConfigDef  *config_def     = this->def();
     if (!config_def) {
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", Line %1%: can not find config define")%__LINE__;
+        BOOST_LOG_TRIVIAL(error) << boost::format("Line %1%: can not find config define")%__LINE__;
         return -1;
     }
 
@@ -8622,7 +10177,7 @@ int DynamicPrintConfig::update_values_from_multi_to_multi_2(const std::vector<st
 
         const ConfigOptionDef *optdef  = config_def->get(key);
         if (!optdef) {
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: can not find opt define for %2%")%__LINE__%key;
+            BOOST_LOG_TRIVIAL(warning) << boost::format("Line %1%: can not find opt define for %2%")%__LINE__%key;
             continue;
         }
         switch (optdef->type) {
@@ -8684,7 +10239,7 @@ int DynamicPrintConfig::update_values_from_multi_to_multi_2(const std::vector<st
                 break;
             }
             default:
-                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: unsupported option type for %2%")%__LINE__%key;
+                BOOST_LOG_TRIVIAL(warning) << boost::format("Line %1%: unsupported option type for %2%")%__LINE__%key;
                 break;
         }
     }
@@ -8730,9 +10285,14 @@ int DynamicPrintConfig::get_extruder_nozzle_volume_count(int extruder_count, std
         count = 0;
         for (int i = 0; i < extruder_count;  i++)
         {
-            count += extruder_nozzle_counts[i].size();
             for (auto& iter: extruder_nozzle_counts[i])
-                nozzle_volume_types[i].push_back(iter.first);
+            {
+                if (iter.second > 0)
+                {
+                    count++;
+                    nozzle_volume_types[i].push_back(iter.first);
+                }
+            }
         }
     }
     /*auto opt_extruder_nozzle_volume_types = dynamic_cast<const ConfigOptionInts*>(this->option("extruder_nozzle_volume_type"));
@@ -8762,22 +10322,23 @@ std::vector<int> DynamicPrintConfig::update_values_to_printer_extruders(DynamicP
     std::vector<int> variant_index;
     int variant_count = extruder_count;
 
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: extruder_count %2%, extruder_nozzle_volume_count %3%")%__LINE__ %extruder_count %extruder_nozzle_volume_count;
+    BOOST_LOG_TRIVIAL(info) << boost::format("extruder_count %1%, extruder_nozzle_volume_count %2%")%extruder_count %extruder_nozzle_volume_count;
 
     //if (extruder_nozzle_volume_count > 1)
     {
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: different nozzle volume processing")%__LINE__;
+        BOOST_LOG_TRIVIAL(info) << boost::format("different nozzle volume processing");
         //apply process settings
         //auto opt_nozzle_diameters = this->option<ConfigOptionFloats>("nozzle_diameter");
         //int extruder_count = opt_nozzle_diameters->size();
         auto opt_extruder_type = dynamic_cast<const ConfigOptionEnumsGeneric*>(printer_config.option("extruder_type"));
         auto opt_nozzle_volume_type = dynamic_cast<const ConfigOptionEnumsGeneric*>(printer_config.option("nozzle_volume_type"));
         if (!opt_extruder_type || !opt_nozzle_volume_type) {
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: extruder_type or nozzle_volume_type not found, skipping")%__LINE__;
+            BOOST_LOG_TRIVIAL(warning) << boost::format("extruder_type or nozzle_volume_type not found, skipping");
             return variant_index;
         }
 
         if (extruder_id > 0 && extruder_id <= static_cast<unsigned> (extruder_count)) {
+            //材料参数处理
             variant_index.resize(1);
             ExtruderType extruder_type = (ExtruderType)(opt_extruder_type->get_at(extruder_id - 1));
             NozzleVolumeType nozzle_volume_type = (NozzleVolumeType)(opt_nozzle_volume_type->get_at(extruder_id - 1));
@@ -8787,8 +10348,8 @@ std::vector<int> DynamicPrintConfig::update_values_to_printer_extruders(DynamicP
                 nozzle_volume_type = filament_nvt;
             }
             else if (nozzle_volume_type != filament_nvt) {
-                BOOST_LOG_TRIVIAL(info) << __FUNCTION__
-                                        << boost::format(", Line %1%: nozzle_volume_type is %2%,  not equal to filament_nvt %3%") % __LINE__ % nozzle_volume_type % filament_nvt;
+                BOOST_LOG_TRIVIAL(info)
+                                        << boost::format("nozzle_volume_type is %1%,  not equal to filament_nvt %2%")% nozzle_volume_type % filament_nvt;
                 // assert(false);
             }
 
@@ -8796,14 +10357,14 @@ std::vector<int> DynamicPrintConfig::update_values_to_printer_extruders(DynamicP
             variant_index[0] = get_index_for_extruder(extruder_id, id_name, extruder_type, nozzle_volume_type, variant_name);
 
             if (variant_index[0] < 0) {
-                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", Line %1%: could not found extruder_type %2%, nozzle_volume_type %3%, for filament")
-                    % __LINE__ % s_keys_names_ExtruderType[extruder_type] % get_nozzle_volume_type_string(nozzle_volume_type);
+                BOOST_LOG_TRIVIAL(error) << boost::format("could not found extruder_type %1%, nozzle_volume_type %2%, for filament")% s_keys_names_ExtruderType[extruder_type] % get_nozzle_volume_type_string(nozzle_volume_type);
                 /*assert(false);*/
             }
 
             variant_count = 1;
         }
         else {
+            //机器和工艺参数处理
             if  (extruder_nozzle_volume_count > extruder_count){
                 variant_count = extruder_nozzle_volume_count;
             } else
@@ -8830,9 +10391,8 @@ std::vector<int> DynamicPrintConfig::update_values_to_printer_extruders(DynamicP
                     //variant index
                     variant_index[v_index] = get_index_for_extruder(e_index+1, id_name, extruder_type, nozzle_volume_type, variant_name);
                     if (variant_index[v_index] < 0) {
-                        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", Line %1%: could not found extruder_type %2%, nozzle_volume_type %3%, extruder_index %4%, nvt_index %5%, nvt_count %6%")
-                            %__LINE__ %s_keys_names_ExtruderType[extruder_type] % get_nozzle_volume_type_string(nozzle_volume_type) % (e_index+1) %nvt_index %nvt_count;
-                        assert(false);
+                        BOOST_LOG_TRIVIAL(error) << boost::format("could not found extruder_type %1%, nozzle_volume_type %2%, extruder_index %3%, nvt_index %4%, nvt_count %5%")%s_keys_names_ExtruderType[extruder_type] % get_nozzle_volume_type_string(nozzle_volume_type) % (e_index+1) %nvt_index %nvt_count;
+                        // assert(false);
                         //for some updates happens in a invalid state(caused by popup window)
                         //we need to avoid crash
                         variant_index[v_index] = 0;
@@ -8844,14 +10404,14 @@ std::vector<int> DynamicPrintConfig::update_values_to_printer_extruders(DynamicP
 
         const ConfigDef       *config_def     = this->def();
         if (!config_def) {
-            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", Line %1%: can not find config define")%__LINE__;
+            BOOST_LOG_TRIVIAL(error) << boost::format("can not find config define");
             return variant_index;
         }
         for (auto& key: key_set)
         {
             const ConfigOptionDef *optdef  = config_def->get(key);
             if (!optdef) {
-                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: can not find opt define for %2%")%__LINE__%key;
+                BOOST_LOG_TRIVIAL(warning) << boost::format("can not find opt define for %1%")%key;
                 continue;
             }
             switch (optdef->type) {
@@ -8961,7 +10521,7 @@ std::vector<int> DynamicPrintConfig::update_values_to_printer_extruders(DynamicP
                     break;
                 }
                 default:
-                    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: unsupported option type for %2%")%__LINE__%key;
+                    BOOST_LOG_TRIVIAL(warning) << boost::format("unsupported option type for %1%")%key;
                     break;
             }
         }
@@ -8975,14 +10535,14 @@ void DynamicPrintConfig::update_values_to_printer_extruders_for_multiple_filamen
     //int extruder_count, extruder_volume_type_count;
     //bool different_extruder = printer_config.support_different_extruders(extruder_count);
 
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: extruder_count %2%, extruder_nozzle_volume_count %3%")%__LINE__ %extruder_count %extruder_nozzle_volume_count;
+    BOOST_LOG_TRIVIAL(info) << boost::format("extruder_count %1%, extruder_nozzle_volume_count %2%")%extruder_count %extruder_nozzle_volume_count;
 
     //if (extruder_nozzle_volume_count > 1)
     {
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: different nozzle volume processing")%__LINE__;
+        BOOST_LOG_TRIVIAL(info) << boost::format("different nozzle volume processing");
         auto opt_filament_map = printer_config.option<ConfigOptionInts>("filament_map");
         if (!opt_filament_map) {
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: filament_map not found, skipping")%__LINE__;
+            BOOST_LOG_TRIVIAL(warning) << boost::format("filament_map not found, skipping");
             return;
         }
         std::vector<int> filament_maps = opt_filament_map->values;
@@ -8993,7 +10553,7 @@ void DynamicPrintConfig::update_values_to_printer_extruders_for_multiple_filamen
         auto opt_extruder_type = dynamic_cast<const ConfigOptionEnumsGeneric*>(printer_config.option("extruder_type"));
         auto opt_nozzle_volume_type = dynamic_cast<const ConfigOptionEnumsGeneric*>(printer_config.option("nozzle_volume_type"));
         if (!opt_extruder_type || !opt_nozzle_volume_type) {
-            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: extruder_type or nozzle_volume_type not found, skipping")%__LINE__;
+            BOOST_LOG_TRIVIAL(warning) << boost::format("extruder_type or nozzle_volume_type not found, skipping");
             return;
         }
 
@@ -9011,15 +10571,15 @@ void DynamicPrintConfig::update_values_to_printer_extruders_for_multiple_filamen
             ExtruderType extruder_type = (ExtruderType)(opt_extruder_type->get_at(filament_maps[f_index] - 1));
             NozzleVolumeType nozzle_volume_type = (NozzleVolumeType)(opt_nozzle_volume_type->get_at(filament_maps[f_index] - 1));
 
-            if ((extruder_nozzle_volume_count > extruder_count || nozzle_volume_type == nvtHybrid) && (!filament_volume_maps.empty())) {
+            if ((extruder_nozzle_volume_count > extruder_count || nozzle_volume_type == nvtHybrid) &&
+                f_index < (int)filament_volume_maps.size()) {
                 nozzle_volume_type = (NozzleVolumeType)(filament_volume_maps[f_index]);
             }
 
             //variant index
             variant_index[f_index] = get_index_for_extruder(f_index+1, id_name, extruder_type, nozzle_volume_type, variant_name);
             if (variant_index[f_index] < 0) {
-                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", Line %1%: could not found extruder_type %2%, nozzle_volume_type %3%, filament_index %4%, extruder index %5%")
-                    %__LINE__ %s_keys_names_ExtruderType[extruder_type] % get_nozzle_volume_type_string(nozzle_volume_type) % (f_index+1) %filament_maps[f_index];
+                BOOST_LOG_TRIVIAL(error) << boost::format("could not found extruder_type %1%, nozzle_volume_type %2%, filament_index %3%, extruder index %4%")%s_keys_names_ExtruderType[extruder_type] % get_nozzle_volume_type_string(nozzle_volume_type) % (f_index+1) %filament_maps[f_index];
                 /*assert(false);*/
                 //for some updates happens in a invalid state(caused by popup window)
                 //we need to avoid crash
@@ -9036,7 +10596,7 @@ void DynamicPrintConfig::update_values_to_printer_extruders_for_multiple_filamen
 
         const ConfigDef       *config_def     = this->def();
         if (!config_def) {
-            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", Line %1%: can not find config define")%__LINE__;
+            BOOST_LOG_TRIVIAL(error) << boost::format("can not find config define");
             return;
         }
         bool has_id_key = !id_name.empty() && key_set.count(id_name) > 0;
@@ -9049,7 +10609,7 @@ void DynamicPrintConfig::update_values_to_printer_extruders_for_multiple_filamen
                 continue;
             const ConfigOptionDef *optdef  = config_def->get(key);
             if (!optdef) {
-                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: can not find opt define for %2%")%__LINE__%key;
+                BOOST_LOG_TRIVIAL(warning) << boost::format("can not find opt define for %1%")%key;
                 continue;
             }
             switch (optdef->type) {
@@ -9152,7 +10712,7 @@ void DynamicPrintConfig::update_values_to_printer_extruders_for_multiple_filamen
                     break;
                 }
                 default:
-                    BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: unsupported option type for %2%")%__LINE__%key;
+                    BOOST_LOG_TRIVIAL(warning) << boost::format("unsupported option type for %1%")%key;
                     break;
             }
         }
@@ -9176,11 +10736,11 @@ void DynamicPrintConfig::update_filament_config_values_for_multiple_extruders(Dy
                                                                               std::string                                                    id_name,
                                                                               std::string                                                    variant_name)
 {
-    BOOST_LOG_TRIVIAL(info) << __FUNCTION__
-                            << boost::format(", Line %1%: extruder_count %2%, extruder_nozzle_volume_count %3%") % __LINE__ % extruder_count % extruder_nozzle_volume_count;
+    BOOST_LOG_TRIVIAL(info)
+                            << boost::format("extruder_count %1%, extruder_nozzle_volume_count %2%")% extruder_count % extruder_nozzle_volume_count;
 
     {
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: different nozzle volume processing") % __LINE__;
+        BOOST_LOG_TRIVIAL(info) << boost::format("different nozzle volume processing");
         std::vector<int> filament_maps  = printer_config.option<ConfigOptionInts>("filament_map")->values;
         size_t           filament_count = filament_maps.size();
 
@@ -9207,10 +10767,9 @@ void DynamicPrintConfig::update_filament_config_values_for_multiple_extruders(Dy
                     nozzle_volume_type = nozzle_info.nozzle_volume_type;
                     int param_index = get_index_for_extruder(f_index + 1, id_name, extruder_type, nozzle_volume_type, variant_name);
                     if (param_index < 0) {
-                        BOOST_LOG_TRIVIAL(error) << __FUNCTION__
+                        BOOST_LOG_TRIVIAL(error)
                                                  << boost::format(
-                                                        ", Line %1%: could not found extruder_type %2%, nozzle_volume_type %3%, filament_index %4%, extruder index %5%") %
-                                                        __LINE__ % s_keys_names_ExtruderType[extruder_type] % get_nozzle_volume_type_string(nozzle_volume_type) % (f_index + 1) %
+                                                        "could not found extruder_type %1%, nozzle_volume_type %2%, filament_index %3%, extruder index %4%")% s_keys_names_ExtruderType[extruder_type] % get_nozzle_volume_type_string(nozzle_volume_type) % (f_index + 1) %
                                                         filament_maps[f_index];
                         assert(false);
                         // for some updates happens in a invalid state(caused by popup window)
@@ -9229,14 +10788,14 @@ void DynamicPrintConfig::update_filament_config_values_for_multiple_extruders(Dy
                 }
             } else {
                 // filament not used in slicing
-                if ((extruder_nozzle_volume_count > extruder_count || nozzle_volume_type==nvtHybrid) && (!filament_volume_maps.empty())) {
+                if ((extruder_nozzle_volume_count > extruder_count || nozzle_volume_type == nvtHybrid) &&
+                    f_index < (int)filament_volume_maps.size()) {
                     nozzle_volume_type = (NozzleVolumeType) (filament_volume_maps[f_index]);
                 }
                 int param_index = get_index_for_extruder(f_index + 1, id_name, extruder_type, nozzle_volume_type, variant_name);
                 if (param_index < 0) {
-                    BOOST_LOG_TRIVIAL(error) << __FUNCTION__
-                                             << boost::format(", Line %1%: could not found extruder_type %2%, nozzle_volume_type %3%, filament_index %4%, extruder index %5%") %
-                                                    __LINE__ % s_keys_names_ExtruderType[extruder_type] % get_nozzle_volume_type_string(nozzle_volume_type) % (f_index + 1) %
+                    BOOST_LOG_TRIVIAL(error)
+                                             << boost::format("could not found extruder_type %1%, nozzle_volume_type %2%, filament_index %3%, extruder index %4%")% s_keys_names_ExtruderType[extruder_type] % get_nozzle_volume_type_string(nozzle_volume_type) % (f_index + 1) %
                                                     filament_maps[f_index];
                     assert(false);
                     // for some updates happens in a invalid state(caused by popup window)
@@ -9257,13 +10816,13 @@ void DynamicPrintConfig::update_filament_config_values_for_multiple_extruders(Dy
 
         const ConfigDef *config_def = this->def();
         if (!config_def) {
-            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(", Line %1%: can not find config define") % __LINE__;
+            BOOST_LOG_TRIVIAL(error) << boost::format("can not find config define");
             return;
         }
         for (auto &key : key_set) {
             const ConfigOptionDef *optdef = config_def->get(key);
             if (!optdef) {
-                BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: can not find opt define for %2%") % __LINE__ % key;
+                BOOST_LOG_TRIVIAL(warning) << boost::format("can not find opt define for %1%")% key;
                 continue;
             }
             switch (optdef->type) {
@@ -9295,7 +10854,7 @@ void DynamicPrintConfig::update_filament_config_values_for_multiple_extruders(Dy
                 trim_option_values<ConfigOptionEnumsGeneric, int>(this->option<ConfigOptionEnumsGeneric>(key), trim_param_indices);
                 break;
             }
-            default: BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", Line %1%: unsupported option type for %2%") % __LINE__ % key; break;
+            default: BOOST_LOG_TRIVIAL(warning) << boost::format("unsupported option type for %1%")% key; break;
             }
         }
     }
@@ -9327,12 +10886,12 @@ void DynamicPrintConfig::update_non_diff_values_to_base_config(DynamicPrintConfi
     }
     else if ((cur_extruder_ids.size() > 0) && cur_variant_count != cur_extruder_ids.size()){
         //should not happen
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(" size of %1% = %2%, not equal to size of %3% = %4%")
+        BOOST_LOG_TRIVIAL(error) << boost::format("size of %1% = %2%, not equal to size of %3% = %4%")
              %extruder_variant_name %cur_variant_count %extruder_id_name %cur_extruder_ids.size();
     }
     else if ((target_extruder_ids.size() > 0) && target_variant_count != target_extruder_ids.size()){
         //should not happen
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(" size of %1% = %2%, not equal to size of %3% = %4%")
+        BOOST_LOG_TRIVIAL(error) << boost::format("size of %1% = %2%, not equal to size of %3% = %4%")
              %extruder_variant_name %target_variant_count %extruder_id_name %target_extruder_ids.size();
     }
     else {
@@ -9354,7 +10913,7 @@ void DynamicPrintConfig::update_non_diff_values_to_base_config(DynamicPrintConfi
         ConfigOption *opt_src = this->option(opt);
         const ConfigOption *opt_target = new_config.option(opt);
         if (opt_src && opt_target && (*opt_src != *opt_target)) {
-            BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" change key %1% from old_value %2% to inherit's value %3%")
+            BOOST_LOG_TRIVIAL(debug) << boost::format("change key %1% from old_value %2% to inherit's value %3%")
                     %opt %(opt_src->serialize()) %(opt_target->serialize());
             if (different_keys.find(opt) == different_keys.end()) {
                 opt_src->set(opt_target);
@@ -9407,12 +10966,12 @@ void DynamicPrintConfig::update_diff_values_to_child_config(DynamicPrintConfig& 
     }
     else if ((cur_extruder_ids.size() > 0) && cur_variant_count != cur_extruder_ids.size()){
         //should not happen
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(" size of %1% = %2%, not equal to size of %3% = %4%")
+        BOOST_LOG_TRIVIAL(error) << boost::format("size of %1% = %2%, not equal to size of %3% = %4%")
              %extruder_variant_name %cur_variant_count %extruder_id_name %cur_extruder_ids.size();
     }
     else if ((target_extruder_ids.size() > 0) && target_variant_count != target_extruder_ids.size()){
         //should not happen
-        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(" size of %1% = %2%, not equal to size of %3% = %4%")
+        BOOST_LOG_TRIVIAL(error) << boost::format("size of %1% = %2%, not equal to size of %3% = %4%")
              %extruder_variant_name %target_variant_count %extruder_id_name %target_extruder_ids.size();
     }
     else {
@@ -9439,7 +10998,7 @@ void DynamicPrintConfig::update_diff_values_to_child_config(DynamicPrintConfig& 
             ConfigOption *opt_src = this->option(opt);
             const ConfigOption *opt_target = new_config.option(opt);
             if (opt_src && opt_target && (*opt_src != *opt_target)) {
-                BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" change key %1% from base_value %2% to child's value %3%")
+                BOOST_LOG_TRIVIAL(debug) << boost::format("change key %1% from base_value %2% to child's value %3%")
                         %opt %(opt_src->serialize()) %(opt_target->serialize());
                 if (opt_target->is_scalar()
                     || is_filament_extruder_override_key(opt)
@@ -9457,12 +11016,71 @@ void DynamicPrintConfig::update_diff_values_to_child_config(DynamicPrintConfig& 
                 }
             }
         } catch (const std::runtime_error &e) {
-            BOOST_LOG_TRIVIAL(error) << __FUNCTION__
-                                     << boost::format(", Line %1%: exception when update_diff_values_to_child_config for key %2%, error: %3%") % __LINE__ % opt % e.what();
+            BOOST_LOG_TRIVIAL(error)
+                                     << boost::format("exception when update_diff_values_to_child_config for key %1%, error: %2%")% opt % e.what();
             throw;
         }
     }
     return;
+}
+
+// Match "@BBL H3C" / "Bambu Lab H3C" as a whole model name, so that e.g. "H3CP" is not matched.
+static bool refers_to_legacy_print_extruder_id_printer(const std::string &name)
+{
+    static const std::vector<std::string> prefixes = {"@BBL ", "Bambu Lab "};
+    static const std::vector<std::string> models   = {"H3C", "P3C"};
+    for (const std::string &prefix : prefixes)
+        for (const std::string &model : models) {
+            const std::string token = prefix + model;
+            for (size_t pos = name.find(token); pos != std::string::npos; pos = name.find(token, pos + 1)) {
+                const size_t end = pos + token.size();
+                if (end == name.size() || name[end] == ' ' || name[end] == '(')
+                    return true;
+            }
+        }
+    return false;
+}
+
+bool DynamicPrintConfig::normalize_legacy_print_extruder_id(const std::map<std::string, std::string> &key_values)
+{
+    auto *opt = this->option<ConfigOptionInts>("print_extruder_id");
+    if (opt == nullptr || opt->values.empty())
+        return false;
+    const int min_id = *std::min_element(opt->values.begin(), opt->values.end());
+    if (min_id <= 1)
+        return false;
+
+    auto version_iter = key_values.find(BBL_JSON_KEY_VERSION);
+    if (version_iter == key_values.end())
+        return false;
+    boost::optional<Semver> version = Semver::parse(version_iter->second);
+    if (!version)
+        return false;
+    auto name_iter = key_values.find(BBL_JSON_KEY_NAME);
+    const bool is_project_settings = name_iter != key_values.end() && name_iter->second == "project_settings";
+    if (*version >= Semver(is_project_settings ? "02.09.01.73" : "02.09.00.76"))
+        return false;
+
+    std::vector<std::string> names;
+    for (const char *key : {BBL_JSON_KEY_NAME, BBL_JSON_KEY_INHERITS}) {
+        auto iter = key_values.find(key);
+        if (iter != key_values.end())
+            names.push_back(iter->second);
+    }
+    for (const char *key : {"inherits", "print_settings_id", "printer_settings_id", "printer_model"}) {
+        if (auto *str_opt = this->option<ConfigOptionString>(key))
+            names.push_back(str_opt->value);
+    }
+    if (auto *printers = this->option<ConfigOptionStrings>("compatible_printers"))
+        names.insert(names.end(), printers->values.begin(), printers->values.end());
+    if (std::none_of(names.begin(), names.end(), refers_to_legacy_print_extruder_id_printer))
+        return false;
+
+    const std::string old_value = opt->serialize();
+    for (int &id : opt->values)
+        id -= min_id - 1;
+    BOOST_LOG_TRIVIAL(warning) << boost::format("normalize legacy print_extruder_id from %1% to %2%, version %3%") % old_value % opt->serialize() % version_iter->second;
+    return true;
 }
 
 void update_static_print_config_from_dynamic(ConfigBase& config, const DynamicPrintConfig& dest_config, std::vector<int> variant_index, std::set<std::string>& key_set1, int stride)
@@ -9487,6 +11105,117 @@ void update_static_print_config_from_dynamic(ConfigBase& config, const DynamicPr
         config.apply(dest_config, true);
 }
 
+bool filament_variant_lengths_valid(const DynamicPrintConfig &config)
+{
+    if (!config.option("extruder_variant_list"))
+        return true;
+
+    const auto *filament_colour = config.option<ConfigOptionStrings>("filament_colour");
+    const size_t num_filaments = filament_colour ? filament_colour->size() : 0;
+
+    const auto *self_index = config.option<ConfigOptionInts>("filament_self_index");
+    const size_t self_index_count = self_index ? self_index->size() : num_filaments;
+
+    const auto *variants = config.option<ConfigOptionStrings>("filament_extruder_variant");
+    const size_t variant_count = variants ? variants->size() : 0;
+
+    return variant_count == self_index_count && variant_count >= num_filaments;
+}
+
+void align_filament_variant_overrides(DynamicPrintConfig &config)
+{
+    // Only handle_hotend_as_extruder machines store filament toolchange overrides as one value per filament.
+    const auto *hotend_as_extruder = config.option<ConfigOptionBool>("handle_hotend_as_extruder");
+    if (!hotend_as_extruder || !hotend_as_extruder->value)
+        return;
+
+    const auto *variants = config.option<ConfigOptionStrings>("filament_extruder_variant");
+    const auto *self_idx = config.option<ConfigOptionInts>("filament_self_index");
+    if (!variants || !self_idx || variants->values.empty() || self_idx->values.size() != variants->values.size())
+        return;
+
+    const size_t variant_count = variants->values.size();
+    int filament_count = 0;
+    for (int id : self_idx->values)
+        filament_count = std::max(filament_count, id);
+    // Already one slot per variant, or the self index does not describe one group per filament.
+    if (filament_count <= 0 || static_cast<size_t>(filament_count) == variant_count)
+        return;
+
+    for (const char *opt_key : { "filament_retract_length_toolchange", "filament_retract_restart_extra_toolchange" }) {
+        auto *opt = dynamic_cast<ConfigOptionVectorBase *>(config.option(opt_key, false));
+        // Only the "one value per filament" shape is realigned. A vector that already
+        // matches the variant list, or has some other length, is left alone.
+        if (!opt || opt->size() != static_cast<size_t>(filament_count))
+            continue;
+        ConfigOption *src = opt->clone();
+        opt->resize(variant_count, src);
+        for (size_t i = 0; i < variant_count; ++i) {
+            const int filament = self_idx->values[i];
+            if (filament > 0 && filament <= filament_count)
+                opt->set_at(src, i, static_cast<size_t>(filament - 1));
+        }
+        delete src;
+    }
+}
+
+// Multi-diameter: the machine retraction_length is stored per machine variant, and one variant can carry
+// nozzles of different diameters. Filament rows without their own filament_retraction_length take the
+// length the rule set gives for the diameter of the nozzle the filament is assigned to and for the
+// extruder type of the row's variant.
+static void apply_multi_nozzle_retraction_length(const DynamicPrintConfig &config, const ConfigOptionFloatsNullable &filament_retraction,
+                                                 ConfigOptionFloatsNullable &retraction)
+{
+    const auto *self_index = config.option<ConfigOptionInts>("filament_self_index");
+    const auto *variants   = config.option<ConfigOptionStrings>("filament_extruder_variant");
+    const auto *selected   = config.option<ConfigOptionStrings>("filament_diameter_map");
+    if (self_index == nullptr || selected == nullptr || self_index->values.size() != retraction.values.size())
+        throw ConfigurationError("filament_self_index does not match the filament retraction rows");
+    if (variants == nullptr || variants->values.size() != retraction.values.size())
+        throw ConfigurationError("filament_extruder_variant does not match the filament retraction rows");
+
+    for (size_t row = 0; row < retraction.values.size(); ++row) {
+        if (!filament_retraction.is_nil(row))
+            continue;
+        const int filament_id = self_index->values[row];
+        if (filament_id < 1 || size_t(filament_id) > selected->values.size())
+            throw ConfigurationError("filament_self_index is out of the filament_diameter_map range");
+        const std::string &diameter_str = selected->values[filament_id - 1];
+        if (diameter_str.empty() || diameter_str.find(';') != std::string::npos)
+            continue;
+        const double diameter = string_to_double_decimal_point(diameter_str.c_str());
+        retraction.values[row] = multi_nozzle_retraction_length(config, diameter, extruder_type_of_variant(variants->values[row]),
+                                                                retraction.values[row]);
+    }
+}
+
+std::vector<int> filament_override_default_indices(const std::string &opt_key, size_t row_count,
+                                                          const DynamicPrintConfig &config, const std::vector<int> &filament_map_indices)
+{
+    const auto *self_index = config.option<ConfigOptionInts>("filament_self_index");
+    const auto *variants = config.option<ConfigOptionStrings>("filament_extruder_variant");
+    const auto *machine_variants = config.option<ConfigOptionStrings>("printer_extruder_variant");
+    std::vector<int> indices = filament_map_indices;
+    indices.resize(row_count, 0);
+    if (!filament_options_with_variant.count("filament_" + opt_key) || !self_index || !variants ||
+        self_index->size() != row_count || variants->size() != row_count)
+        return indices;
+
+    for (size_t row = 0; row < row_count; ++row) {
+        const int filament = self_index->values[row] - 1;
+        indices[row] = filament >= 0 && size_t(filament) < filament_map_indices.size() ? filament_map_indices[filament] : 0;
+        // Keep the assigned head when both heads have the same variant. Only a
+        // row split onto a different variant needs another machine default row.
+        if (machine_variants && indices[row] >= 0 && size_t(indices[row]) < machine_variants->size() &&
+            machine_variants->values[indices[row]] == variants->values[row])
+            continue;
+        const int machine = find_printer_variant_index(config, variants->values[row]);
+        if (machine >= 0)
+            indices[row] = machine;
+    }
+    return indices;
+}
+
 void compute_filament_override_value(const std::string& opt_key, const ConfigOption *opt_old_machine, const ConfigOption *opt_new_machine, const ConfigOption *opt_new_filament, const DynamicPrintConfig& new_full_config,
     t_config_option_keys& diff_keys, DynamicPrintConfig& filament_overrides, std::vector<int>& f_map_indices)
 {
@@ -9509,8 +11238,13 @@ void compute_filament_override_value(const std::string& opt_key, const ConfigOpt
         opt_new_filament = &opt_retraction_distance_default;
     }
 
+    auto default_indices = filament_override_default_indices(opt_key, static_cast<const ConfigOptionVectorBase *>(opt_new_filament)->size(),
+                                                             new_full_config, f_map_indices);
     auto opt_copy = opt_new_machine->clone();
-    opt_copy->apply_override(opt_new_filament, f_map_indices);
+    opt_copy->apply_override(opt_new_filament, default_indices);
+    if (opt_key == "retraction_length" && multi_nozzle_diameter_mode_enabled(new_full_config))
+        apply_multi_nozzle_retraction_length(new_full_config, *static_cast<const ConfigOptionFloatsNullable *>(opt_new_filament),
+                                             *static_cast<ConfigOptionFloatsNullable *>(opt_copy));
     bool changed = *opt_old_machine != *opt_copy;
 
     if (changed) {
@@ -9557,6 +11291,21 @@ std::map<std::string, std::string> validate(const FullPrintConfig &cfg, bool und
     // --perimeters
     if (cfg.wall_loops.value < 0) {
         error_message.emplace("wall_loops", L("invalid value ") + std::to_string(cfg.wall_loops.value));
+    }
+    if (cfg.periodic_modifier_skip_layers.value < 0) {
+        error_message.emplace("periodic_modifier_skip_layers", L("invalid value ") + std::to_string(cfg.periodic_modifier_skip_layers.value));
+    }
+    if (cfg.periodic_modifier_apply_layers.value < 1) {
+        error_message.emplace("periodic_modifier_apply_layers", L("invalid value ") + std::to_string(cfg.periodic_modifier_apply_layers.value));
+    }
+    if (cfg.conformal_link_keep_layers.value < 0) {
+        error_message.emplace("conformal_link_keep_layers", L("invalid value ") + std::to_string(cfg.conformal_link_keep_layers.value));
+    }
+    if (cfg.conformal_link_flip_layers.value < 0) {
+        error_message.emplace("conformal_link_flip_layers", L("invalid value ") + std::to_string(cfg.conformal_link_flip_layers.value));
+    }
+    if (cfg.conformal_ray_count.value < 0) {
+        error_message.emplace("conformal_ray_count", L("invalid value ") + std::to_string(cfg.conformal_ray_count.value));
     }
 
     // --solid-layers
@@ -10119,6 +11868,12 @@ CLIMiscConfigDef::CLIMiscConfigDef()
     def->cli_params = "\"filament1.json;filament2.json;...\"";
     def->set_default_value(new ConfigOptionStrings());
 
+    def = this->add("old_to_new_filament_map", coInts);
+    def->label = "Old to new filament map";
+    def->tooltip = "One-to-one map from old 1-based filament ids to new 1-based ids. Length equals old filament count.";
+    def->cli_params = "\"1,2,3,5,6\"";
+    def->set_default_value(new ConfigOptionInts());
+
     def = this->add("skip_objects", coInts);
     def->label = "Skip Objects";
     def->tooltip = "Skip some objects in this print";
@@ -10158,6 +11913,12 @@ CLIMiscConfigDef::CLIMiscConfigDef()
     def->label = "Load assemble list";
     def->tooltip = "Load assemble object list from config file";
     def->cli_params = "assemble_list.json";
+    def->set_default_value(new ConfigOptionString());
+
+    def = this->add("import_positions", coString);
+    def->label = "Import arrange positions";
+    def->tooltip = "Import model instance positions from a JSON file produced by arrange export";
+    def->cli_params = "positions.json";
     def->set_default_value(new ConfigOptionString());
 
     /*def = this->add("output", coString);
@@ -10247,6 +12008,14 @@ CLIMiscConfigDef::CLIMiscConfigDef()
     def = this->add("skip_modified_gcodes", coBool);
     def->label = "Skip modified gcodes in 3mf";
     def->tooltip = "Skip the modified gcodes in 3mf from Printer or filament Presets";
+    def->cli_params = "option";
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("switch_process", coBool);
+    def->label = "Switch process by layer height";
+    def->tooltip = "When switching machine, load the new machine's system process with the same layer height, "
+                   "and keep the values of keys listed in different_settings_to_system. "
+                   "Only when no process is specified; if no process matches, the original process is used";
     def->cli_params = "option";
     def->set_default_value(new ConfigOptionBool(false));
 
@@ -10432,48 +12201,93 @@ bool has_skirt(const ConfigBase& cfg)
     return (opt_skirt_height && opt_skirt_height->getInt() > 0 && opt_skirt_loops && opt_skirt_loops->getInt() > 0)
         || (opt_draft_shield && opt_draft_shield->getInt() != dsDisabled);
 }
-float get_real_skirt_dist(const ConfigBase& cfg)
+// Shared gate of all get_real_skirt_dist() overloads: tells whether a per-object skirt expansion
+// applies at all and, if so, reports the effective loop count and the configured gap.
+static bool skirt_expansion_params(const ConfigBase &cfg, int &skirt_loops, float &skirt_distance)
 {
     auto opt_skirt_per_object = cfg.option("skirt_per_object");
     if (!opt_skirt_per_object || !opt_skirt_per_object->getBool())
-        return 0.f;
+        return false;
 
     if (!has_skirt(cfg))
-        return 0.f;
+        return false;
 
     auto opt_skirt_loops = cfg.option("skirt_loops");
-    int skirt_loops = opt_skirt_loops ? opt_skirt_loops->getInt() : 0;
+    skirt_loops = opt_skirt_loops ? opt_skirt_loops->getInt() : 0;
     auto opt_draft_shield = cfg.option("draft_shield");
     if (opt_draft_shield && opt_draft_shield->getInt() != dsDisabled && skirt_loops == 0)
         skirt_loops = 1;
     if (skirt_loops <= 0)
-        return 0.f;
+        return false;
 
-    auto  opt_dist       = cfg.option("skirt_distance");
-    float skirt_distance = opt_dist ? static_cast<float>(opt_dist->getFloat()) : 0.f;
+    auto opt_dist  = cfg.option("skirt_distance");
+    skirt_distance = opt_dist ? static_cast<float>(opt_dist->getFloat()) : 0.f;
+    return true;
+}
 
-    auto  opt_nozzle     = cfg.option("nozzle_diameter");
-    auto  opt_nozzle_f   = dynamic_cast<const ConfigOptionFloats *>(opt_nozzle);
-    float nozzle_dia     = opt_nozzle_f ? static_cast<float>(opt_nozzle_f->get_at(0)) : 0.4f;
+// Skirt flow inferred from the config alone, mirroring Print::skirt_flow().
+static Flow skirt_flow_from_config(const ConfigBase &cfg, unsigned int filament_id)
+{
+    ConfigOptionFloat width_opt(0.);
+    auto opt_lw = cfg.option<ConfigOptionFloat>("initial_layer_line_width");
+    if (opt_lw && opt_lw->value > 0)
+        width_opt = *opt_lw;
+    if (width_opt.value == 0) {
+        auto opt_gen_lw = cfg.option<ConfigOptionFloat>("line_width");
+        if (opt_gen_lw && opt_gen_lw->value > 0)
+            width_opt = *opt_gen_lw;
+    }
+
     auto  opt_lh       = cfg.option("initial_layer_print_height");
     float layer_height = opt_lh ? static_cast<float>(opt_lh->getFloat()) : 0.2f;
 
-    // Use Flow to compute actual extrusion width and spacing,
-    // matching Print::skirt_flow() / _make_skirt() exactly.
-    ConfigOptionFloat width_opt;
-    auto opt_lw = cfg.option("initial_layer_line_width");
-    width_opt.value = (opt_lw && opt_lw->getFloat() > 0) ? opt_lw->getFloat() : 0;
-    if (width_opt.value == 0) {
-        auto opt_gen_lw = cfg.option("line_width");
-        width_opt.value = (opt_gen_lw && opt_gen_lw->getFloat() > 0) ? opt_gen_lw->getFloat() : 0;
-    }
-    Flow flow = Flow::new_from_config_width(frPerimeter, width_opt, nozzle_dia, layer_height);
-    float spacing    = flow.spacing();
-    float flow_width = flow.width();
+    float nozzle_dia = nozzle_diameter_for_filament(cfg, filament_id);
+    if (nozzle_dia <= 0.f)
+        nozzle_dia = 0.4f;
+
+    return Flow::new_from_config_width(
+        frPerimeter, width_opt, float(primary_nozzle_diameter(cfg)),
+        nozzle_dia, layer_height,
+        multi_nozzle_diameter_mode_enabled(cfg));
+}
+
+float get_real_skirt_dist(const ConfigBase& cfg, const Flow &flow)
+{
+    int   skirt_loops    = 0;
+    float skirt_distance = 0.f;
+    if (!skirt_expansion_params(cfg, skirt_loops, skirt_distance))
+        return 0.f;
 
     // Outermost skirt centerline = skirt_distance + (N-0.5)*spacing,
     // plus half extrusion width for the physical outer edge.
-    return skirt_distance + (skirt_loops - 0.5f) * spacing + 0.5f * flow_width;
+    return skirt_distance + (skirt_loops - 0.5f) * flow.spacing() + 0.5f * flow.width();
+}
+
+float get_real_skirt_dist(const ConfigBase& cfg, const std::vector<unsigned int> &filament_ids)
+{
+    int   skirt_loops    = 0;
+    float skirt_distance = 0.f;
+    if (!skirt_expansion_params(cfg, skirt_loops, skirt_distance))
+        return 0.f;
+
+    // Same selection rule as Print::skirt_flow(): start from the dedicated skirt filament and keep
+    // the widest spacing among the filaments in use. Without it a mixed-diameter setup would
+    // reserve less room here than the slicer later extrudes.
+    const auto        *opt_skirt_filament = cfg.option<ConfigOptionInt>("support_filament");
+    const unsigned int skirt_filament     = opt_skirt_filament && opt_skirt_filament->value > 0 ?
+        static_cast<unsigned int>(opt_skirt_filament->value) : 0;
+    Flow flow = skirt_flow_from_config(cfg, skirt_filament);
+    for (unsigned int filament_id : filament_ids) {
+        const Flow candidate = skirt_flow_from_config(cfg, filament_id);
+        if (candidate.spacing() > flow.spacing())
+            flow = candidate;
+    }
+    return get_real_skirt_dist(cfg, flow);
+}
+
+float get_real_skirt_dist(const ConfigBase& cfg)
+{
+    return get_real_skirt_dist(cfg, std::vector<unsigned int>{});
 }
 } // namespace Slic3r
 

@@ -11,11 +11,11 @@
 
 #include "OptionsGroup.hpp"
 #include "GLCanvas3D.hpp"
+#include "GLToolbar.hpp"
 #include "Selection.hpp"
 #include "format.hpp"
 //BBS: add partplate related logic
 #include "PartPlate.hpp"
-#include "ColorDecomposeSupport.hpp"
 
 #include "Gizmos/GLGizmoSVG.hpp"
 #include "Gizmos/GLGizmoAlignment.hpp"
@@ -23,6 +23,7 @@
 #include <boost/algorithm/string.hpp>
 #include "slic3r/Utils/FixModelByWin10.hpp"
 #include "ParamsPanel.hpp"
+#include "libslic3r/Log.hpp"
 
 namespace Slic3r
 {
@@ -57,7 +58,7 @@ static SettingsFactory::Bundle FREQ_SETTINGS_BUNDLE_FFF =
     //BBS
     { L("Quality"), { "layer_height" } },
     { L("Shell"), { "wall_loops", "top_shell_layers", "bottom_shell_layers"} },
-    { L("Infill")               , { "sparse_infill_density", "sparse_infill_pattern" } },
+    { L("Infill")               , { "sparse_infill_density", "sparse_infill_pattern", "conformal_infill", "conformal_stagger", "conformal_link_keep_layers", "conformal_link_flip_layers", "conformal_pole", "conformal_ray_count", "conformal_hub_radius" } },
     // BBS
     { L("Support")     , { "enable_support", "support_type", "support_threshold_angle",
                                     "support_base_pattern", "support_on_build_plate_only","support_critical_regions_only",
@@ -82,7 +83,8 @@ std::map<std::string, std::vector<SimpleSettingData>>  SettingsFactory::OBJECT_C
                     {"seam_position", "",3}, {"seam_gap", "",4}, {"wipe_speed", "",5},
                     {"slice_closing_radius", "",6}, {"resolution", "",7},
                     {"xy_hole_compensation", "",8}, {"xy_contour_compensation", "",9}, {"elefant_foot_compensation", "",10},
-                    {"precise_z_height", "",10}
+                    {"precise_z_height", "",10}, {"internal_bridge_density", "",11},
+                    {"set_other_flow_ratios", "",12}
 
                     }},
     { L("Support"), {{"brim_type", "",1},{"brim_width", "",2},{"brim_object_gap", "",3},
@@ -92,7 +94,8 @@ std::map<std::string, std::vector<SimpleSettingData>>  SettingsFactory::OBJECT_C
                     {"support_top_z_distance", "",13},{"support_bottom_z_distance", "",12},{"support_base_pattern", "",14},{"support_base_pattern_spacing", "",15},
                     {"support_interface_top_layers", "",16},{"support_interface_bottom_layers", "",17},{"support_interface_spacing", "",18},{"support_bottom_interface_spacing", "",19},
                     {"support_object_xy_distance", "",20}, {"bridge_no_support", "",21},{"max_bridge_length", "",22},{"support_critical_regions_only", "",23},{"support_remove_small_overhang","",27},
-                    {"support_object_first_layer_gap","",28}
+                    {"support_object_first_layer_gap","",28},
+                    {"support_flow_ratio", "",29}, {"support_interface_flow_ratio", "",30}
                             }},
     { L("Speed"), {{"support_speed", "",12}, {"support_interface_speed", "",13}
                     }}
@@ -100,19 +103,22 @@ std::map<std::string, std::vector<SimpleSettingData>>  SettingsFactory::OBJECT_C
 
 // todo multi_extruders: Does the following need to be modified?
 std::map<std::string, std::vector<SimpleSettingData>>  SettingsFactory::PART_CATEGORY_SETTINGS=
-    {{L("Quality"), {{"ironing_type", "", 8}, {"ironing_flow", "", 9}, {"ironing_spacing", "", 10}, {"ironing_inset", "", 11}, {"ironing_speed", "", 12}, {"ironing_direction", "",13}, {"bridge_density", "", 14}
+    {{L("Quality"), {{"ironing_type", "", 8}, {"ironing_flow", "", 9}, {"ironing_spacing", "", 10}, {"ironing_inset", "", 11}, {"ironing_speed", "", 12}, {"ironing_direction", "",13}, {"bridge_density", "", 14},
+                    {"first_layer_flow_ratio", "", 15}, {"outer_wall_flow_ratio", "", 16}, {"inner_wall_flow_ratio", "", 17},
+                    {"overhang_flow_ratio", "", 18}, {"sparse_infill_flow_ratio", "", 19}, {"internal_solid_infill_flow_ratio", "", 20}, {"gap_fill_flow_ratio", "", 21}
                     }},
     { L("Strength"), {{"wall_loops", "",1},{"top_shell_layers", "",1},{"top_shell_thickness", "",1},
                     {"bottom_shell_layers", "",1}, {"bottom_shell_thickness", "",1}, {"sparse_infill_density", "",1},
-                    {"sparse_infill_pattern", "",1},{"sparse_infill_anchor", "",1},{"sparse_infill_anchor_max", "",1}, {"sparse_infill_lattice_angle_1", "",1},{"sparse_infill_lattice_angle_2", "",1},
+                    {"sparse_infill_pattern", "",1},{"conformal_infill", "",1},{"conformal_stagger", "",1},{"conformal_link_keep_layers", "",1},{"conformal_link_flip_layers", "",1},{"conformal_pole", "",1},{"conformal_ray_count", "",1},{"conformal_hub_radius", "",1},{"sparse_infill_anchor", "",1},{"sparse_infill_anchor_max", "",1}, {"sparse_infill_lattice_angle_1", "",1},{"sparse_infill_lattice_angle_2", "",1},
                     {"top_surface_pattern", "",1},{"top_surface_density", "",1},{"monotonic_travel_into_wall", "",1},
                     {"bottom_surface_pattern", "",1}, {"bottom_surface_density", "",1}, {"internal_solid_infill_pattern", "",1}, {"sub_top_surface_pattern", "",1},
-                    {"infill_combination", "",1}, {"infill_wall_overlap", "",1}, {"infill_direction", "",1}, {"bridge_angle", "",1},{"minimum_sparse_infill_area", "",1}
+                    {"infill_combination", "",1}, {"infill_wall_overlap", "",1}, {"infill_direction", "",1}, {"bridge_angle", "",1},{"minimum_sparse_infill_area", "",1},
+                    {"interlocking_beam", "",1}
                     }},
     { L("Speed"), {{"outer_wall_speed", "",1},{"inner_wall_speed", "",2},{"sparse_infill_speed", "",3},{"top_surface_speed", "",4}, {"internal_solid_infill_speed", "",5},
                     {"enable_overhang_speed", "",6}, {"overhang_1_4_speed", "",7}, {"overhang_2_4_speed", "",8}, {"overhang_3_4_speed", "",9}, {"overhang_4_4_speed", "",10}, {"overhang_totally_speed", "",11},
-                    {"bridge_speed", "",12}, {"gap_infill_speed", "",13}, {"enable_height_slowdown", "", 14}, {"slowdown_start_height", "", 15}, {"slowdown_start_speed", "", 16}, {"slowdown_start_acc", "", 17},
-                    {"slowdown_end_height", "", 18}, {"slowdown_end_speed", "", 19}, {"slowdown_end_acc", "", 20}
+                    {"bridge_speed", "",12}, {"internal_bridge_speed", "",13}, {"gap_infill_speed", "",14}, {"enable_height_slowdown", "", 15}, {"slowdown_start_height", "", 16}, {"slowdown_start_speed", "", 17}, {"slowdown_start_acc", "", 18},
+                    {"slowdown_end_height", "", 19}, {"slowdown_end_speed", "", 20}, {"slowdown_end_acc", "", 21}
                     }}
 };
 
@@ -143,7 +149,7 @@ std::vector<SimpleSettingData> SettingsFactory::get_visible_options(const std::s
         //Shell
         "wall_loops", "top_shell_layers", "bottom_shell_layers", "top_shell_thickness", "bottom_shell_thickness",
         //Infill
-        "sparse_infill_density", "sparse_infill_pattern", "top_surface_pattern", "bottom_surface_pattern", "infill_combination", "infill_direction", "infill_wall_overlap",
+        "sparse_infill_density", "sparse_infill_pattern", "conformal_infill", "conformal_stagger", "conformal_link_keep_layers", "conformal_link_flip_layers", "conformal_pole", "conformal_ray_count", "conformal_hub_radius", "top_surface_pattern", "bottom_surface_pattern", "infill_combination", "infill_direction", "infill_wall_overlap",
         //speed
         "inner_wall_speed", "outer_wall_speed", "sparse_infill_speed", "internal_solid_infill_speed", "top_surface_speed", "gap_infill_speed"
         };
@@ -1267,14 +1273,9 @@ void MenuFactory::create_default_menu()
         []() {return true; }, m_parent);
 #endif
 
-    m_default_menu.AppendSeparator();
-
-    append_menu_check_item(&m_default_menu, wxID_ANY, _L("Show Labels by Layer"), "",
-        [](wxCommandEvent&) { plater()->show_view3D_layer_labels(!plater()->are_view3D_layer_labels_shown()); plater()->get_current_canvas3D()->post_event(SimpleEvent(wxEVT_PAINT)); }, &m_default_menu,
-        []() { return plater()->is_view3D_shown(); }, [this]() { return plater()->are_view3D_layer_labels_shown(); }, m_parent);
-    append_menu_check_item(&m_default_menu, wxID_ANY, _L("Show Labels by Object"), "",
-        [](wxCommandEvent&) { plater()->show_view3D_object_labels(!plater()->are_view3D_object_labels_shown()); plater()->get_current_canvas3D()->post_event(SimpleEvent(wxEVT_PAINT)); }, &m_default_menu,
-        []() { return plater()->is_view3D_shown(); }, [this]() { return plater()->are_view3D_object_labels_shown(); }, m_parent);
+    append_menu_item(&m_default_menu, wxID_ANY, _L("Add New Plate"), _L("Add a new plate"),
+        [](wxCommandEvent &) { plater()->get_current_canvas3D()->post_event(SimpleEvent(EVT_GLTOOLBAR_ADD_PLATE)); },
+        "", nullptr, []() { return plater()->can_add_plate(); }, m_parent);
 }
 
 void MenuFactory::create_common_object_menu(wxMenu* menu)
@@ -1514,14 +1515,6 @@ void MenuFactory::create_filament_action_menu(wxMenu* menu, int active_filament_
 {
     m_filament_menu_active_id = active_filament_menu_id;
 
-    auto can_decompose = [this]() {
-        if (!plater())
-            return false;
-        if (plater()->sidebar().combos_filament().size() < 2)
-            return false;
-        return decompose_color_block_reason(m_filament_menu_active_id) == DecomposeColorBlockReason::None;
-    };
-
     append_menu_item(
         menu, wxID_ANY, _L("Edit"), "", [](wxCommandEvent&) {
             if (plater())
@@ -1534,14 +1527,6 @@ void MenuFactory::create_filament_action_menu(wxMenu* menu, int active_filament_
                 plater()->sidebar().delete_filament(kSidebarContextMenuFilamentId);
         }, "", nullptr, []() { return true; }, nullptr);
     delete_item->Enable(plater() && plater()->sidebar().combos_filament().size() > 1);
-
-    const auto reason = decompose_color_block_reason(active_filament_menu_id);
-    auto* decompose_item = append_menu_item(
-        menu, wxID_ANY, decompose_color_menu_label(reason), "", [](wxCommandEvent&) {
-            if (plater())
-                plater()->sidebar().decompose_filament_color(kSidebarContextMenuFilamentId);
-        }, "", nullptr, []() { return true; }, nullptr);
-    decompose_item->Enable(can_decompose());
 
     wxMenu* sub_menu = new wxMenu();
     std::vector<wxBitmap*> icons = get_extruder_color_icons(true);
@@ -1752,6 +1737,8 @@ wxMenu* MenuFactory::part_menu()
     append_menu_items_convert_unit(&m_part_menu);
     append_menu_item_change_filament(&m_part_menu);
     append_menu_item_per_object_settings(&m_part_menu);
+    // Single volume selection uses this menu, not the multi-selection menu.
+    append_menu_item_sub_merge(&m_part_menu);
     {
         NetworkAgent* agent = GUI::wxGetApp().getAgent();
         if (agent) agent->track_update_property("part_menu", std::to_string(++part_menu_count));
@@ -1912,8 +1899,8 @@ wxMenu* MenuFactory::assemble_multi_selection_menu()
 
 wxMenu *MenuFactory::filament_action_menu(int active_filament_menu_id) {
     // Recreate the whole popup each time so Windows does not keep the previous HMENU width
-    // after a long disabled "Decompose Color (...)" label. Keep the unique_ptr until the next
-    // popup so the menu is not destroyed while PopupMenu is running.
+    // (the "Merge with" submenu depends on the active filament). Keep the unique_ptr until the
+    // next popup so the menu is not destroyed while PopupMenu is running.
     m_filament_popup_menu = std::make_unique<wxMenu>();
     create_filament_action_menu(m_filament_popup_menu.get(), active_filament_menu_id);
     return m_filament_popup_menu.get();
@@ -1925,6 +1912,7 @@ wxMenu* MenuFactory::plate_menu()
 {
     append_menu_item_locked(&m_plate_menu);
     append_menu_item_plate_name(&m_plate_menu);
+    append_menu_item_show_labels(&m_plate_menu);
     {
         NetworkAgent* agent = GUI::wxGetApp().getAgent();
         if (agent) agent->track_update_property("plate_menu", std::to_string(++plate_menu_count));
@@ -2287,22 +2275,89 @@ void MenuFactory::append_menu_item_align_distribute(wxMenu *menu)
 
 void MenuFactory::append_menu_item_sub_merge(wxMenu *menu)
 {
+    const wxString name = _L("Split as New Object");
+    if (const int existing = menu->FindItem(name); existing != wxNOT_FOUND)
+        menu->Destroy(existing);
+
+    // Hidden when the only selected object has a single volume. Shown when one or more
+    // volumes of a multi-volume object are selected, including a single selected volume.
+    // Both the promoted set and the volumes left behind need a solid part.
+    auto can_split_as_object = []() {
+        if (plater()->canvas3D()->get_canvas_type() != GLCanvas3D::ECanvasType::CanvasView3D)
+            return false;
+        if (obj_list()->has_selected_cut_object())
+            return false;
+
+        wxDataViewItemArray sels;
+        obj_list()->GetSelections(sels);
+        if (sels.IsEmpty())
+            return false;
+
+        int obj_idx = -1;
+        int selected_volumes = 0;
+        std::vector<int> vol_idxs;
+        for (const wxDataViewItem& item : sels) {
+            if (!(list_model()->GetItemType(item) & itVolume))
+                return false;
+            const int temp_obj_idx = obj_list()->GetModel()->GetObjectIdByItem(item);
+            if (temp_obj_idx < 0)
+                return false;
+            if (obj_idx < 0)
+                obj_idx = temp_obj_idx;
+            else if (temp_obj_idx != obj_idx)
+                return false;
+            const int vol_idx = obj_list()->GetModel()->GetVolumeIdByItem(item);
+            if (vol_idx < 0)
+                return false;
+            vol_idxs.push_back(vol_idx);
+            ++selected_volumes;
+        }
+        const auto* objects = obj_list()->objects();
+        if (objects == nullptr || obj_idx >= static_cast<int>(objects->size()))
+            return false;
+        const ModelObject* mo = (*objects)[obj_idx];
+        if (mo == nullptr || mo->volumes.size() <= 1 || selected_volumes >= static_cast<int>(mo->volumes.size()))
+            return false;
+        std::vector<bool> selected(mo->volumes.size(), false);
+        bool selected_has_part = false;
+        for (int vol_idx : vol_idxs) {
+            if (vol_idx < 0 || vol_idx >= static_cast<int>(mo->volumes.size()) || mo->volumes[vol_idx] == nullptr)
+                continue;
+            selected[vol_idx] = true;
+            if (mo->volumes[vol_idx]->is_model_part())
+                selected_has_part = true;
+        }
+        if (!selected_has_part)
+            return false;
+        for (size_t i = 0; i < mo->volumes.size(); ++i) {
+            if (selected[i] || mo->volumes[i] == nullptr)
+                continue;
+            if (mo->volumes[i]->is_model_part())
+                return true;
+        }
+        return false;
+    };
+    if (!can_split_as_object())
+        return;
+
+    int insert_pos = wxNOT_FOUND;
+    if (const int split_id = menu->FindItem(_L("Split")); split_id != wxNOT_FOUND) {
+        const size_t count = menu->GetMenuItemCount();
+        for (size_t i = 0; i < count; ++i) {
+            wxMenuItem* item = menu->FindItemByPosition(static_cast<int>(i));
+            if (item != nullptr && item->GetId() == split_id) {
+                insert_pos = static_cast<int>(i) + 1;
+                break;
+            }
+        }
+    }
+
     append_menu_item(
-        menu, wxID_ANY, _L("Sub merge"), "",
+        menu, wxID_ANY, name, "",
         [this](wxCommandEvent &) {
             obj_list()->add_new_model_object_from_old_object();
         },
-        "", nullptr,
-        []() {
-            if (plater()->canvas3D()->get_canvas_type() != GLCanvas3D::ECanvasType::CanvasView3D)
-                return false;
-            else {
-                if (obj_list()->has_selected_cut_object())
-                    return false;
-                return true;
-            }
-        },
-        m_parent);
+        "", nullptr, can_split_as_object, m_parent, insert_pos);
 }
 
 void MenuFactory::append_menu_item_per_object_process(wxMenu* menu)
@@ -2518,6 +2573,56 @@ void MenuFactory::append_menu_item_fill_bed(wxMenu *menu)
         [](wxCommandEvent &) { plater()->fill_bed_with_instances(); }, "", nullptr, []() { return plater()->can_increase_instances(); }, m_parent);
 }
 
+void MenuFactory::append_menu_item_show_labels(wxMenu *menu)
+{
+    const std::vector<wxString> names = { _L("Show Labels by Layer"), _L("Show Labels by Object") };
+    for (const wxString &name : names) {
+        const int item_id = menu->FindItem(name);
+        if (item_id != wxNOT_FOUND)
+            menu->Destroy(item_id);
+    }
+
+    auto get_context_plate = []() -> PartPlate * {
+        PartPlateList &list      = plater()->get_partplate_list();
+        int            plate_idx = plater()->GetPlateIndexByRightMenuInLeftUI();
+        if (plate_idx < 0) {
+            GLCanvas3D *canvas = plater()->get_current_canvas3D();
+            if (canvas) {
+                const int hover_idx = canvas->GetHoverId();
+                if (hover_idx >= 0)
+                    plate_idx = hover_idx / PartPlate::GRABBER_COUNT;
+            }
+        }
+        if (plate_idx >= 0 && plate_idx < list.get_plate_count())
+            return list.get_plate(plate_idx);
+        PartPlate *plate = list.get_selected_plate();
+        return plate ? plate : list.get_curr_plate();
+    };
+    auto plate_is_by_object = [get_context_plate]() {
+        PartPlate *plate = get_context_plate();
+        return plate && plate->get_real_print_seq() == PrintSequence::ByObject;
+    };
+
+    wxMenuItem *labels_item = append_menu_check_item(menu, wxID_ANY, names[0], "",
+        [plate_is_by_object](wxCommandEvent &) {
+            if (plate_is_by_object())
+                plater()->show_view3D_object_labels(!plater()->are_view3D_object_labels_shown());
+            else
+                plater()->show_view3D_layer_labels(!plater()->are_view3D_layer_labels_shown());
+            plater()->get_current_canvas3D()->post_event(SimpleEvent(wxEVT_PAINT));
+        },
+        menu, []() { return plater()->is_view3D_shown(); },
+        [plate_is_by_object]() {
+            return plate_is_by_object() ? plater()->are_view3D_object_labels_shown() : plater()->are_view3D_layer_labels_shown();
+        },
+        m_parent);
+    m_parent->Bind(wxEVT_UPDATE_UI, [labels_item, plate_is_by_object](wxUpdateUIEvent &evt) {
+        labels_item->SetItemLabel(plate_is_by_object() ? _L("Show Labels by Object") : _L("Show Labels by Layer"));
+        evt.Enable(plater()->is_view3D_shown());
+        evt.Check(plate_is_by_object() ? plater()->are_view3D_object_labels_shown() : plater()->are_view3D_layer_labels_shown());
+    }, labels_item->GetId());
+}
+
 void MenuFactory::append_menu_item_plate_name(wxMenu *menu)
 {
     wxString name= _L("Edit Plate Name");
@@ -2561,7 +2666,7 @@ void MenuFactory::update_object_menu()
 
 void MenuFactory::update_default_menu()
 {
-    for (auto& name : { _L("Add Primitive") , _L("Show Labels") }) {
+    for (auto& name : { _L("Add Primitive"), _L("Add New Plate") }) {
         const auto menu_item_id = m_default_menu.FindItem(name);
         if (menu_item_id != wxNOT_FOUND)
             m_default_menu.Destroy(menu_item_id);

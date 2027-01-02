@@ -1,8 +1,10 @@
 #include "GCodeWriter.hpp"
 #include "CustomGCode.hpp"
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <locale>
 #include <map>
 #include <assert.h>
 
@@ -81,6 +83,20 @@ void GCodeWriter::set_extruders(std::vector<unsigned int> extruder_ids)
         (even if prints only uses that one) since we need to output Tx commands
         first extruder has index 0 */
     this->multiple_extruders = (*std::max_element(extruder_ids.begin(), extruder_ids.end())) > 0;
+
+    update_exclusive_nozzles();
+}
+
+void GCodeWriter::update_exclusive_nozzles()
+{
+    const std::vector<int> &nozzle_map = config.filament_nozzle_map.values;
+    std::map<int, int> filaments_per_nozzle;
+    for (const Extruder &e : m_filament_extruders)
+        if (e.id() < nozzle_map.size())
+            ++filaments_per_nozzle[nozzle_map[e.id()]];
+
+    for (Extruder &e : m_filament_extruders)
+        e.set_exclusive_nozzle(e.id() < nozzle_map.size() && filaments_per_nozzle[nozzle_map[e.id()]] == 1);
 }
 
 std::string GCodeWriter::preamble()
@@ -119,7 +135,8 @@ std::string GCodeWriter::postamble() const
     return gcode.str();
 }
 
-std::string GCodeWriter::set_temperature(unsigned int temperature, bool wait, int tool) const
+std::string GCodeWriter::set_temperature(
+    unsigned int temperature, bool wait, int tool, TemperatureCommandType command_type) const
 {
     if (wait && (FLAVOR_IS(gcfMakerWare) || FLAVOR_IS(gcfSailfish)))
         return "";
@@ -138,7 +155,10 @@ std::string GCodeWriter::set_temperature(unsigned int temperature, bool wait, in
     }
 
     std::ostringstream gcode;
-    gcode << code << " ";
+    gcode << code;
+    if (command_type == TemperatureCommandType::LayerChange && code == "M104")
+        gcode << " M";
+    gcode << " ";
     if (FLAVOR_IS(gcfMach3) || FLAVOR_IS(gcfMachinekit)) {
         gcode << "P";
     } else {
@@ -313,8 +333,9 @@ std::string GCodeWriter::set_acceleration_impl(unsigned int acceleration)
 std::string GCodeWriter::set_pressure_advance(double pa, bool is_bbl_bowden) const
 {
     std::ostringstream gcode;
-    if (pa < 0) return gcode.str();
-    if (false) { // todo: bbl printer
+    if (!std::isfinite(pa) || pa < 0) return gcode.str();
+    gcode.imbue(std::locale::classic());
+    if (m_is_bbl_printer && !is_bbl_bowden) {
         // OrcaSlicer: set L1000 to use linear model
         gcode << "M400\n M900 K" << std::setprecision(4) << pa << " L1000 M10 ; Override pressure advance value\n";
     } else {
@@ -328,6 +349,20 @@ std::string GCodeWriter::set_pressure_advance(double pa, bool is_bbl_bowden) con
             gcode << "M400\n M900 K" << std::setprecision(4) << pa << "; Override pressure advance value\n";
     }
     return gcode.str();
+}
+
+std::string GCodeWriter::set_filament_pressure_advance(unsigned int filament_id) const
+{
+    const size_t filament_config_index = get_filament_config_idx(config, filament_id);
+    if (!config.enable_pressure_advance.get_at(filament_config_index))
+        return {};
+
+    // Filament IDs and physical extruder IDs differ for AMS and dual-head
+    // printers. X2D's Bowden head uses the same M901 model as PA calibration.
+    const size_t extruder_id = get_extruder_index(config, filament_id);
+    const bool is_bbl_bowden = m_is_bbl_printer && extruder_id < config.extruder_type.size() &&
+                              config.extruder_type.get_at(extruder_id) == etBowden;
+    return set_pressure_advance(config.pressure_advance.get_at(filament_config_index), is_bbl_bowden);
 }
 
 std::string GCodeWriter::set_jerk_xy(double jerk)
@@ -1001,12 +1036,13 @@ std::string GCodeWriter::set_fan(unsigned int speed) const
     return GCodeWriter::set_fan(this->config.gcode_flavor, speed);
 }
 
-//BBS: set additional fan speed for BBS machine only
-std::string GCodeWriter::set_additional_fan(unsigned int speed)
+//BBS: set the speed of one auxiliary part cooling fan, addressed by its M106 P index
+std::string GCodeWriter::set_additional_fan(int gcode_index, unsigned int speed)
 {
     std::ostringstream gcode;
 
-    gcode << "M106 " << "P2 " << "S" << (int)(255.0 * speed / 100.0);
+    const int fan_speed = (int)(255.0 * speed / 100.0);
+    gcode << "M106 " << "P" << gcode_index << " " << "S" << fan_speed;
     if (GCodeWriter::full_gcode_comment) {
         if (speed == 0)
             gcode << " ; disable additional fan ";
@@ -1014,6 +1050,7 @@ std::string GCodeWriter::set_additional_fan(unsigned int speed)
             gcode << " ; enable additional fan ";
     }
     gcode << "\n";
+
     return gcode.str();
 }
 

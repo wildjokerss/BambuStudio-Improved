@@ -23,3 +23,5 @@
   I've also added a setting from Orca Slicer to allow to modify other flow ratios, as seen below:
 
   <img width="415" height="338" alt="CleanShot 2026-09-10 at 11 51 02" src="https://github.com/user-attachments/assets/217b75ff-b4da-4fff-8240-e95821cfec83" />
+
+For custom builds, see [printing through Bambu Connect and troubleshooting send failures](docs/printing-from-custom-builds.md).

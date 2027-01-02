@@ -150,6 +150,13 @@ function handleDeviceInfo(data) {
         return;
     }
     deviceInfo = data;
+    // Guard against malformed nozzle entries from the C++ side (e.g. a printer preset
+    // whose name doesn't end in "<number> nozzle" gets mis-parsed into a non-numeric
+    // placeholder like "-") — anything that isn't a plain number is dropped here instead
+    // of being rendered as a bogus checkbox/tab.
+    deviceInfo.nozzles = (deviceInfo.nozzles || []).filter(function (n) {
+        return /^\d+(\.\d+)?$/.test(n);
+    });
     $('#device-name').text(data.device_name || data.printer_model_id || '');
 
     // 渲染基准预设下拉
@@ -341,6 +348,8 @@ function renderParamList() {
         { label: _t('t285'),                             initialKey: 'eng_plate_temp_initial_layer',       otherKey: 'eng_plate_temp' },
         { label: _t('t286'),                             initialKey: 'hot_plate_temp_initial_layer',       otherKey: 'hot_plate_temp' },
         { label: _t('t287'),                             initialKey: 'textured_plate_temp_initial_layer',  otherKey: 'textured_plate_temp' },
+        // Hide 3D Effect Plate temperatures from the custom filament wizard.
+        // { label: _t('t400'),                             initialKey: 'effect_plate_temp_initial_layer',    otherKey: 'effect_plate_temp' },
         { label: _t('t288'),                             initialKey: 'nozzle_temperature_initial_layer',   otherKey: 'nozzle_temperature' },
     ];
 

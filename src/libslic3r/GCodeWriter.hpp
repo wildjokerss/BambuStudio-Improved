@@ -18,6 +18,11 @@ enum class LiftType {
     SpiralLift
 };
 
+enum class TemperatureCommandType {
+    Default,
+    LayerChange
+};
+
 class GCodeWriter {
 public:
     GCodeConfig config;
@@ -45,6 +50,8 @@ public:
     void                 apply_print_config(const PrintConfig &print_config);
     // Extruders are expected to be sorted in an increasing order.
     void                 set_extruders(std::vector<unsigned int> extruder_ids);
+    // Recompute which filaments have a hotend to themselves, based on config.filament_nozzle_map.
+    void                 update_exclusive_nozzles();
     const std::vector<Extruder>& extruders() const { return m_filament_extruders; }
     std::vector<unsigned int> extruder_ids() const {
         std::vector<unsigned int> out;
@@ -55,7 +62,8 @@ public:
     }
     std::string preamble();
     std::string postamble() const;
-    std::string set_temperature(unsigned int temperature, bool wait = false, int tool = -1) const;
+    std::string set_temperature(unsigned int temperature, bool wait = false, int tool = -1,
+                                TemperatureCommandType command_type = TemperatureCommandType::Default) const;
     std::string set_bed_temperature(int temperature, bool wait = false);
     std::string set_chamber_temperature(int temperature, bool wait = false);
     void set_acceleration(unsigned int acceleration);
@@ -67,6 +75,7 @@ public:
     void set_first_layer_travel_acceleration(const std::vector<unsigned int>& travel_accelerations);
     void set_first_layer(bool is_first_layer);
     std::string set_pressure_advance(double pa, bool is_bbl_bowden = false) const;
+    std::string set_filament_pressure_advance(unsigned int filament_id) const;
     std::string set_jerk_xy(double jerk);
     std::string reset_e(bool force = false);
     std::string update_progress(unsigned int num, unsigned int tot, bool allow_100 = false) const;
@@ -110,8 +119,8 @@ public:
     // To be called by the main thread. It always emits the G-code, it does not remember the previous state.
     // Keeping the state is left to the CoolingBuffer, which runs asynchronously on another thread.
     std::string set_fan(unsigned int speed) const;
-    //BBS: set additional fan speed for BBS machine only
-    static std::string set_additional_fan(unsigned int speed);
+    //BBS: set the speed of one auxiliary part cooling fan, addressed by its M106 P index
+    static std::string set_additional_fan(int gcode_index, unsigned int speed);
     static std::string set_exhaust_fan(int speed,bool add_eol);
     //BBS
     void set_object_start_str(std::string start_string) { m_gcode_label_objects_start = start_string; }

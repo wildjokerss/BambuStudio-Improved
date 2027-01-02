@@ -3,7 +3,7 @@
 
 #include "Job.hpp"
 #include <libslic3r/Thread.hpp>
-#include <boost/log/trivial.hpp>
+#include "libslic3r/Log.hpp"
 
 namespace Slic3r {
 
@@ -37,7 +37,15 @@ void GUI::Job::update_percent_finish()
 
 void GUI::Job::show_error_info(wxString msg, int code, wxString description, wxString extra)
 {
-    m_progress->show_error_info(msg, code, description, extra);
+    // Like update_status(), errors originate in process() on the worker thread.
+    // The progress indicator can resize native windows, so dispatch through this
+    // job's event queue before the final status event. Copy UTF-8 strings to avoid
+    // sharing wxString storage between threads.
+    CallAfter([this, msg = msg.ToStdString(wxConvUTF8), code,
+               description = description.ToStdString(wxConvUTF8), extra = extra.ToStdString(wxConvUTF8)] {
+        m_progress->show_error_info(wxString::FromUTF8(msg), code,
+                                   wxString::FromUTF8(description), wxString::FromUTF8(extra));
+    });
 }
 
 GUI::Job::Job(std::shared_ptr<ProgressIndicator> pri)
@@ -116,6 +124,7 @@ void GUI::Job::start()
             m_worker_error = nullptr;
             m_thread = create_thread([this] { this->run(m_worker_error); });
         } catch (std::exception &) {
+            BOOST_LOG_TRIVIAL(warning) << current_exception_message();
             update_status(status_range(),
                           _(L("Error! Unable to create thread!")));
         }

@@ -2,17 +2,24 @@
 #include "libslic3r/Utils.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 
+#include "slic3r/GUI/DeviceManager.hpp"
+#include "slic3r/GUI/DeviceCore/DevManager.h"
+#include "slic3r/GUI/DeviceCore/DevFilaSystem.h"
+#include "slic3r/GUI/DeviceCore/DevExtruderSystem.h"
+
 #include <boost/filesystem.hpp>
-#include <boost/log/trivial.hpp>
 #include <boost/nowide/fstream.hpp>
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
+#include "libslic3r/Log.hpp"
 
 namespace Slic3r { namespace GUI {
 
@@ -76,14 +83,22 @@ nlohmann::json FilamentSpool::to_json() const
         {"ams_type",        ams_type},
         {"slot_id",         slot_id},
         {"device_name",     device_name},
-        {"tray_label",      [this]() -> std::string {
-            if (ams_id < 0 || slot_id.empty()) return {};
-            try {
-                int tray_id = ams_id * 4 + std::stoi(slot_id);
-                return wxGetApp().transition_tridid(tray_id).ToStdString();
-            } catch (...) { return {}; }
-        }()}
+        {"tray_label",      tray_label()}
     };
+}
+
+std::string FilamentSpool::tray_label() const
+{
+    if (ams_id < 0 || slot_id.empty()) return {};
+    try {
+        // External spools are numbered by their virtual tray id (ams_id); their slot_id is always "0".
+        const bool is_ext    = ams_type == static_cast<int>(DevAmsType::EXT_SPOOL);
+        const int  name_slot = is_ext ? ams_id : std::stoi(slot_id);
+        return DevFilaSystem::GetTrayNameByAmsSlotId(dev_id, ams_id, name_slot, (DevAmsType)ams_type);
+    } catch (...) {
+        BOOST_LOG_TRIVIAL(warning) << current_exception_message();
+        return {};
+    }
 }
 
 SoftMatchFilamentItem SoftMatchFilamentItem::from_json(const nlohmann::json& j)
@@ -187,7 +202,24 @@ FilamentSpool FilamentSpool::from_json(const nlohmann::json& j)
     get("ams_type",        s.ams_type);
     get("slot_id",         s.slot_id);
     get("device_name",     s.device_name);
+    s.normalize_ext_spool_mount();
     return s;
+}
+
+void FilamentSpool::normalize_ext_spool_mount()
+{
+    if (!ams_sn.empty() || ams_id >= 0) return;
+    if (ams_type != -1 && ams_type != static_cast<int>(DevAmsType::EXT_SPOOL)) return;
+    if (slot_id.empty() || slot_id.size() > 3 ||
+        !std::all_of(slot_id.begin(), slot_id.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+        return;
+
+    const int vt_id = std::stoi(slot_id);
+    if (vt_id <= 0 || vt_id > VIRTUAL_TRAY_MAIN_ID) return;
+
+    ams_id   = vt_id;
+    slot_id  = "0";
+    ams_type = static_cast<int>(DevAmsType::EXT_SPOOL);
 }
 
 nlohmann::json FilamentSpool::to_json_with_runtime() const
@@ -299,7 +331,9 @@ bool wgtFilaManagerStore::apply_patch(const std::string& spool_id, const nlohman
         if (!patch.contains(key)) return;
         const auto& v = patch.at(key);
         if (v.is_null()) return;
-        try { v.get_to(dst); } catch (...) {}
+        try { v.get_to(dst); } catch (...) {
+            BOOST_LOG_TRIVIAL(warning) << current_exception_message();
+        }
     };
     get_if("setting_id",      s.filament_id);
     get_if("brand",           s.brand);
@@ -366,34 +400,6 @@ std::vector<std::string> wgtFilaManagerStore::all_spool_ids() const
     return ids;
 }
 
-const FilamentSpool* wgtFilaManagerStore::find_by_setting_and_color(
-    const std::string& setting_id, const std::string& color) const
-{
-    if (setting_id.empty()) return nullptr;
-
-    // 规范化 color 到不带 # 的 6 位大写 RRGGBB：
-    //   AMS 上报格式为 "RRGGBBAA"（8位无#），store 存储格式为 "#RRGGBB"（6位带#）。
-    auto normalize = [](const std::string& c) -> std::string {
-        std::string s = c;
-        if (!s.empty() && s[0] == '#') s = s.substr(1);
-        if (s.size() == 8) s = s.substr(0, 6);
-        for (auto& ch : s) ch = static_cast<char>(toupper(static_cast<unsigned char>(ch)));
-        return s;
-    };
-
-    const std::string norm_color = normalize(color);
-
-    const FilamentSpool* match = nullptr;
-    int count = 0;
-    for (auto& [id, spool] : m_spools) {
-        if (spool.filament_id == setting_id && normalize(spool.color_code) == norm_color) {
-            match = &spool;
-            ++count;
-        }
-    }
-    return count == 1 ? match : nullptr;
-}
-
 // ---------- JSON for WebView ----------
 
 const FilamentSpool* wgtFilaManagerStore::find_by_slot(const std::string& dev_id,
@@ -425,16 +431,19 @@ nlohmann::json wgtFilaManagerStore::spools_to_json() const
     return arr;
 }
 
+static constexpr int MOUNT_HOLD_TICKS = 5;
+
 bool wgtFilaManagerStore::force_mount_spool(const std::string& spool_id,
                                             const std::string& dev_id,
                                             const std::string& dev_name,
                                             int                ams_id,
                                             int                ams_type,
-                                            const std::string& slot_id)
+                                            const std::string& slot_id,
+                                            const std::string& ams_sn)
 {
     auto it = m_spools.find(spool_id);
     if (it == m_spools.end()) {
-        BOOST_LOG_TRIVIAL(warning) << "force_mount_spool: spool_id not found: " << spool_id;
+        BOOST_LOG_TRIVIAL(warning) << "spool_id not found: " << spool_id;
         return false;
     }
     FilamentSpool& s = it->second;
@@ -458,6 +467,8 @@ bool wgtFilaManagerStore::force_mount_spool(const std::string& spool_id,
     s.ams_id      = ams_id;
     s.ams_type    = ams_type;
     s.slot_id     = slot_id;
+    s.ams_sn      = ams_sn;
+    s.mount_hold_count = MOUNT_HOLD_TICKS;
     set_dirty();
     return true;
 }
@@ -476,9 +487,6 @@ bool wgtFilaManagerStore::apply_mount_diff(
         const bool was_our_hold = (s.in_printer && s.dev_id == dev_id);
 
         if (now_present) {
-            // 本轮在本机上：只在字段实际变化时才写，避免每次 sync 都触发前端刷新。
-            //   - 之前挂在别机 → 这里自然抢过所有权（用户换机场景）
-            //   - 之前也挂在本机同槽 → same_state=true，字段一字不改
             const MountUpdate& u = it->second;
             const bool same_state =
                    s.in_printer  == true
@@ -499,11 +507,14 @@ bool wgtFilaManagerStore::apply_mount_diff(
                 changed = true;
                 if (out_changed_ids) out_changed_ids->push_back(id);
             }
+            s.mount_hold_count = 0;
         } else if (was_our_hold) {
-            // 在清空前捕获拔出快照，供 slot-mappings/sync 解绑使用
+            if (s.mount_hold_count > 0) {
+                --s.mount_hold_count;
+                continue;
+            }
             if (out_ejected)
                 out_ejected->push_back({id, s.ams_sn, s.ams_id, s.ams_type, s.slot_id});
-            // 本机上一次拥有它、这次没上报 → 本机拔出事件，清字段
             s.in_printer  = false;
             s.dev_id.clear();
             s.device_name.clear();
@@ -514,7 +525,6 @@ bool wgtFilaManagerStore::apply_mount_diff(
             changed = true;
             if (out_changed_ids) out_changed_ids->push_back(id);
         }
-        // 其余情况（挂在别机 / 从未在位）保持原状
     }
     return changed;
 }

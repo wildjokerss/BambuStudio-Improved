@@ -17,6 +17,7 @@
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/AppConfig.hpp"
 #include "I18N.hpp"
+#include "libslic3r/Log.hpp"
 
 namespace Slic3r { namespace GUI {
 
@@ -108,6 +109,7 @@ const t_field& OptionsGroup::build_field(const t_config_option_key& id, const Co
 				this->on_kill_focus(opt_id);
 	};
     field->m_parent = parent();
+    field->m_reserve_warning_icon = reserve_warning_icons;
 
 	field->m_back_to_initial_value = [this](std::string opt_id) {
 		if (!m_disabled)
@@ -117,6 +119,11 @@ const t_field& OptionsGroup::build_field(const t_config_option_key& id, const Co
 		if (!this->m_disabled)
 			this->back_to_sys_value(opt_id);
 	};
+    if (m_on_out_of_range)
+        field->m_on_out_of_range = [this](const t_config_option_key &opt_id, long entered) {
+            if (!m_disabled)
+                m_on_out_of_range(opt_id, entered);
+        };
 
 	// assign function objects for callbacks, etc.
     return field;
@@ -160,11 +167,17 @@ void OptionsGroup::remove_option_if(std::function<bool(std::string const &)> con
         opts.erase(std::remove_if(opts.begin(), opts.end(), [&comp](Option &o) { return comp(o.opt.opt_key); }), opts.end());
         l.undo_to_sys = true;
     }
-    for (int i = m_lines.size() - 1; i >= 0; --i) {
-        if (m_lines[i].get_options().empty())
-            m_options_mode.erase(m_options_mode.begin() + i);
-    }
     m_lines.erase(std::remove_if(m_lines.begin(), m_lines.end(), [](auto &l) { return l.get_options().empty(); }), m_lines.end());
+
+    // m_options_mode only contains entries for lines with options, while m_lines may
+    // also contain separators. Rebuild it after filtering instead of indexing it with
+    // an m_lines position, which would erase past the end when a separator is present.
+    m_options_mode.clear();
+    for (const Line &line : m_lines) {
+        const auto &options = line.get_options();
+        if (!options.empty())
+            m_options_mode.push_back(options.front().opt.mode);
+    }
     // TODO: remove items from g->m_options;
 }
 
@@ -634,7 +647,7 @@ void OptionsGroup::on_change_OG(const t_config_option_key& opt_id, const boost::
 Option ConfigOptionsGroup::get_option(const std::string& opt_key, int opt_index /*= -1*/)
 {
 	if (!m_config->has(opt_key)) {
-		std::cerr << "No " << opt_key << " in ConfigOptionsGroup config.\n";
+		BOOST_LOG_TRIVIAL(error) << "No " << opt_key << " in ConfigOptionsGroup config.";
 	}
 
 	std::string opt_id = opt_index == -1 ? opt_key : opt_key + "#" + std::to_string(opt_index);
@@ -684,6 +697,8 @@ void ConfigOptionsGroup::on_change_OG(const t_config_option_key& opt_id, const b
 	}
 
 	OptionsGroup::on_change_OG(opt_id, value);
+    if (custom_ctrl)
+        custom_ctrl->refresh_nozzle_mirror_values(opt_id);
 }
 
 void ConfigOptionsGroup::back_to_initial_value(const std::string& opt_key)
@@ -823,6 +838,8 @@ void ConfigOptionsGroup::reload_config()
             this->set_value(opt_id, config_value(opt_key, opt_index, option.gui_flags == "serialized"));
         }
 	}
+    if (custom_ctrl)
+        custom_ctrl->refresh_nozzle_mirror_values();
 }
 
 void ConfigOptionsGroup::Hide()
@@ -1006,7 +1023,8 @@ boost::any ConfigOptionsGroup::config_value(const std::string& opt_key, int opt_
 	}
 	else {
 //		return opt_index == -1 ? m_config->get(opt_key) : m_config->get_at(opt_key, opt_index);
-		return get_config_value(*m_config, opt_key, opt_index);
+		const DynamicPrintConfig *redirect = m_redirect_config ? m_redirect_config(opt_key) : nullptr;
+		return get_config_value(redirect ? *redirect : *m_config, opt_key, opt_index);
 	}
 }
 
@@ -1100,7 +1118,7 @@ boost::any ConfigOptionsGroup::get_config_value(const DynamicPrintConfig& config
     }
     case coPercent: {
         double val = config.option<ConfigOptionPercent>(opt_key2)->value;
-        text_value = wxString::Format(_T("%i"), int(val));
+        text_value = wxString::Format(_T("%.1f"), val);
         ret = text_value;// += "%";
     }
                   break;
@@ -1367,6 +1385,10 @@ std::pair<OG_CustomCtrl*, bool*> ConfigOptionsGroup::get_custom_ctrl_with_blinki
 void ConfigOptionsGroup::change_opt_value(const t_config_option_key& opt_key, const boost::any& value, int opt_index /*= 0*/)
 
 {
+	if (DynamicPrintConfig *redirect = m_redirect_config ? m_redirect_config(opt_key) : nullptr) {
+		Slic3r::GUI::change_opt_value(*redirect, opt_key, value, opt_index);
+		return;
+	}
 	Slic3r::GUI::change_opt_value(const_cast<DynamicPrintConfig&>(*m_config), opt_key, value, opt_index);
 	if (m_modelconfig)
 		m_modelconfig->touch();

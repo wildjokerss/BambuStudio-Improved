@@ -1,0 +1,25 @@
+Include the Windows headers outside namespace OMC (OpenMeshCraft @0e8d12c3).
+
+In Logger.cpp <windows.h> was included inside namespace OMC, so its declarations
+landed in OMC. On ARM64 the interlocked intrinsics declared there then hide the
+global ones and winbase.h does not compile.
+
+diff --git a/src/OpenMeshCraft/Utils/Logger.cpp b/src/OpenMeshCraft/Utils/Logger.cpp
+index 03a72ba..b8f6dc0 100644
+--- a/src/OpenMeshCraft/Utils/Logger.cpp
++++ b/src/OpenMeshCraft/Utils/Logger.cpp
+@@ -55,10 +55,14 @@ Logger::elapsed(const std::chrono::steady_clock::time_point &last)
+ 
+ #ifdef _MSC_VER
+ 
++} // namespace OMC
++
+   #include <windows.h>
+ 
+   #include <psapi.h>
+ 
++namespace OMC {
++
+ // To ensure correct resolution of symbols, add Psapi.lib to TARGETLIBS
+ // and compile with -DPSAPI_VERSION=1
+ 
