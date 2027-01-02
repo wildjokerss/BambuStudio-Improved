@@ -80,7 +80,9 @@ jobs:
         run: |
           brew install automake texinfo
           source .github/scripts/macos_cmake.sh
-          ./BuildMac.sh -s -x -a x86_64 -t 10.15 -1
+          # One job per core. "-1" here built the whole app on a single core.
+          export CMAKE_BUILD_PARALLEL_LEVEL=$(sysctl -n hw.ncpu)
+          ./BuildMac.sh -s -x -a x86_64 -t 10.15
 
       - name: Build slicer mac
         if: inputs.os == 'macos-15' || inputs.os == 'macos-26'
@@ -88,7 +90,9 @@ jobs:
         run: |
           brew install automake texinfo
           source .github/scripts/macos_cmake.sh
-          ./BuildMac.sh -s -x -a universal -t 10.15 -1
+          # One job per core. "-1" here built the whole app on a single core.
+          export CMAKE_BUILD_PARALLEL_LEVEL=$(sysctl -n hw.ncpu)
+          ./BuildMac.sh -s -x -a universal -t 10.15
 
       - name: pack mac app
         if: github.ref != 'refs/heads/main' && (inputs.os == 'macos-15-intel' || inputs.os == 'macos-15' || inputs.os == 'macos-26')
